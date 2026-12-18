@@ -98,6 +98,7 @@ function BZ2_bzlibVersion: PChar;   // returns '1.1.0'
 │       ├── <a href="src/tests/TestHuffman.pas">TestHuffman.pas</a>        # Unit tests for Huffman primitives
 │       ├── <a href="src/tests/TestBzOpen.pas">TestBzOpen.pas</a>         # File modes and descriptor handling
 │       ├── <a href="src/tests/TestRobustness.pas">TestRobustness.pas</a>     # Damaged archives, API errors and buffer bounds
+│       ├── <a href="src/tests/TestStreaming.pas">TestStreaming.pas</a>      # Incremental compression, flushes and concatenated streams
 │       ├── <a href="src/tests/TestRoundTrip.pas">TestRoundTrip.pas</a>      # Compress → decompress, verify recovery
 │       ├── <a href="src/tests/TestReferenceVectors.pas">TestReferenceVectors.pas</a>  # Decompress sample{1,2,3}.bz2 → byte-exact match
 │       ├── <a href="src/tests/TestBitExactness.pas">TestBitExactness.pas</a>   # Pascal compress output == C libbz2 compress output
@@ -163,6 +164,7 @@ Each command rebuilds the CLI and every `src/tests/Test*.pas` program, then runs
 | `TestHuffman` | Code-length assignment, code assignment, and decode-table construction for degenerate, small, and large symbol sets |
 | `TestBzOpen` | Block size for `w0`, creation permissions, close-on-exec and handling of caller-supplied descriptors |
 | `TestRobustness` | Corruption and truncation in both decoder modes, invalid parameters, buffer bounds and cleanup after allocation failures |
+| `TestStreaming` | Status, byte counts and output match C on each run, flush and finish call. Both decoders handle one-byte buffers and preserve unused input across concatenated streams. |
 | `TestRoundTrip` | Compress then decompress recovers the original for random, uniform, pattern, and edge-case buffers across all block sizes (bs=1..9) |
 | `TestReferenceVectors` | The three bzip2 sample files (`sample1.bz2`, `sample2.bz2`, `sample3.bz2`) decompress to their exact reference output |
 | `TestBitExactness` | Pascal-compressed output is byte-identical to C libbz2 output for all block sizes, work factors, and corpus types |
