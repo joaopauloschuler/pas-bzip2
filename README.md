@@ -103,7 +103,7 @@ function BZ2_bzlibVersion: PChar;   // returns '1.1.0'
 │       ├── <a href="src/tests/TestReferenceVectors.pas">TestReferenceVectors.pas</a>  # Decompress sample{1,2,3}.bz2 → byte-exact match
 │       ├── <a href="src/tests/TestBitExactness.pas">TestBitExactness.pas</a>   # Pascal compress output == C libbz2 compress output
 │       ├── <a href="src/tests/TestCrossCompat.pas">TestCrossCompat.pas</a>    # Pascal→C decompress and C→Pascal decompress
-│       ├── <a href="src/tests/Benchmark.pas">Benchmark.pas</a>          # MB/s throughput: Pascal vs C for compress + decompress
+│       ├── <a href="src/tests/Benchmark.pas">Benchmark.pas</a>          # Pascal and C compression and decompression throughput
 │       ├── <a href="src/tests/test_cli.py">test_cli.py</a>            # CLI I/O, verbose output and symlink regression tests
 │       └── <a href="src/tests/build.sh">build.sh</a>               # Build the CLI, tests and benchmark or run the suite
 ├── <a href="bin/">bin/</a>
@@ -192,19 +192,50 @@ Each command rebuilds the CLI and every `src/tests/Test*.pas` program, then runs
 
 ## Running the Benchmark
 
+Build with `src/tests/build.sh` (add the AVX2 flags above for that configuration).
+The benchmark runs separately from the tests and needs no downloads.
+
 ```bash
-bin/Benchmark
+bin/Benchmark --quick                       # smoke test with 3 samples
+bin/Benchmark                               # 7 samples per codec and case
+bin/Benchmark --samples=11 --csv > run.csv  # machine-readable results
+bin/Benchmark path/to/data                  # use one file instead of the built-in datasets
 ```
 
-Measures MB/s throughput for both compression and decompression across three corpora:
+Each dataset runs through the Pascal and C 1.1.0 buffer APIs at block sizes
+1, 5 and 9, for both compression (work factor 30) and decompression (normal mode).
+The built-in datasets use the files in the checkout next to `bin/`.
 
-| Corpus | Description |
-|--------|-------------|
-| `text` | 1 MB cycling printable ASCII (high compressibility) |
-| `binary` | 1 MB pseudo-random bytes (low compressibility) |
-| `ac` | ~1 MB already-compressed data (resists further compression) |
+| Dataset | Contents in order |
+|---------|-------------------|
+| `source` | `src/pasbzip2.pas`, `pasbzip2blocksort.pas`, `pasbzip2compress.pas` and `pasbzip2decompress.pas` |
+| `dvi` | TeX documents from `src/tests/vectors/sample1.ref` and `sample2.ref` |
+| `bz2` | The corresponding `sample1.bz2` and `sample2.bz2` archives as input for recompression |
+| `ascii` | 1 MiB of cycling printable ASCII (space through `~`) |
+| `random` | 1 MiB of pseudorandom bytes from a fixed seed (`0xDEADBEEF`) |
 
-Each combination of corpus × block size (1, 5, 9) × direction (compress, decompress) is run for 10 iterations. The benchmark reports MB/s and the Pascal/C speed ratio for every row, with a summary at the end.
+`--quick` reduces the two synthetic inputs to 128 KiB each. An explicit
+`--samples=N` (3–101) overrides the sample count in either mode. For your own
+data, choose a nonempty file smaller than 2 GiB that fits in memory alongside
+the compressed and output buffers. Tiny inputs give noisy results.
+
+Each case warms up both codecs once, then alternates which runs first on each
+pair of samples. Linux process CPU time excludes time spent waiting for the
+scheduler. Only the buffer API call is timed. The benchmark checks the size and
+every output byte after each call, including warm-ups. It uses a C-generated
+stream as the compression reference and input to both decoders, and checks
+decoded bytes against the original. Errors or mismatches cause a nonzero exit.
+
+Rates are median **MiB/s** of original data in both directions. MAD is the
+median absolute deviation of the rates as a percentage of their median.
+`P/C` divides Pascal's median by C's, so 0.80 means Pascal processed 80% as
+many bytes per CPU second. The compressed size is in bytes.
+
+For comparisons, use the same machine at low load, record the checkout and
+build flags, and repeat the run. Match rows by input size and CRC-32/BZIP2,
+block size and operation. The `source` input changes as the code changes, so
+save a fixed copy when comparing revisions. Check the spread and both rates
+before interpreting small changes in the ratio.
 
 ## Correctness Guarantee
 
