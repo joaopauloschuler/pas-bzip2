@@ -137,20 +137,42 @@ begin
 end;
 
 { ----------------------------------------------------------- }
-{ --- myfeof                                              --- }
+{ --- Raw file I/O                                        --- }
 { ----------------------------------------------------------- }
 
-function myfeof(f: THandle): Bool;
+function readInput(fd: THandle; var buf; count: SizeInt): SizeInt;
+begin
+  repeat
+    Result := fpRead(fd, buf, count);
+  until (Result >= 0) or (fpGetErrno <> ESysEINTR);
+  if Result < 0 then ioError;
+end;
+
+procedure writeOutput(fd: THandle; buf: PByte; count: SizeInt);
 var
-  c: UChar;
   n: SizeInt;
 begin
-  n := fpRead(f, c, 1);
-  if n <= 0 then
-    Exit(BZ_TRUE);
-  { "unget" — seek back one byte }
-  fpLSeek(f, -1, SEEK_CUR);
-  Result := BZ_FALSE;
+  while count > 0 do
+  begin
+    n := fpWrite(fd, buf^, count);
+    if (n < 0) and (fpGetErrno = ESysEINTR) then Continue;
+    if n = 0 then fpSetErrno(ESysEIO);
+    if n <= 0 then ioError;
+    Inc(buf, n);
+    Dec(count, n);
+  end;
+end;
+
+procedure closeInput(fd: THandle);
+begin
+  if (srcMode <> SM_I2O) and (fpClose(fd) <> 0) then ioError;
+end;
+
+procedure closeOutput(fd: THandle);
+begin
+  { Don't retry close during cleanup, even if it reports a delayed write error. }
+  outputHandleJustInCase := THandle(-1);
+  if (srcMode = SM_F2F) and (fpClose(fd) <> 0) then ioError;
 end;
 
 { ----------------------------------------------------------- }
@@ -173,7 +195,7 @@ end;
 
 procedure compressStream(stream: THandle; zStream: THandle);
 label
-  errhandler, errhandler_io;
+  errhandler;
 var
   bzf                                  : BZFILE;
   ibuf                                 : array[0..4999] of UChar;
@@ -194,11 +216,9 @@ begin
   if verbosity >= 2 then
     Write(ErrOutput, #10);
 
-  { Read until EOF — avoid myfeof on pipes (ungetc not possible on raw fds) }
   while True do
   begin
-    nread := fpRead(stream, ibuf[0], 5000);
-    if nread < 0 then goto errhandler_io;
+    nread := readInput(stream, ibuf[0], SizeOf(ibuf));
     if nread = 0 then Break;   { EOF }
     nIbuf := Int32(nread);
     BZ2_bzWrite(@bzerr, bzf, @ibuf[0], nIbuf);
@@ -210,16 +230,10 @@ begin
                      @nbytes_out_lo32, @nbytes_out_hi32);
   if bzerr <> BZ_OK then goto errhandler;
 
-  { skip fflush — no-op for raw fd }
-  if zStream <> THandle(1) then
-  begin
+  if srcMode = SM_F2F then
     applySavedFileAttrToOutputFile(zStream);
-    fpClose(zStream);
-    outputHandleJustInCase := THandle(-1);
-  end;
-  outputHandleJustInCase := THandle(-1);
-  if stream <> THandle(0) then
-    fpClose(stream);
+  closeOutput(zStream);
+  closeInput(stream);
 
   if verbosity >= 1 then
   begin
@@ -252,11 +266,7 @@ errhandler:
   case bzerr of
     BZ_CONFIG_ERROR: configError;
     BZ_MEM_ERROR:    outOfMemory;
-    BZ_IO_ERROR:
-      begin
-      errhandler_io:
-        ioError;
-      end;
+    BZ_IO_ERROR:     ioError;
     else
       panic('compress:unexpected error');
   end;
@@ -269,7 +279,9 @@ end;
 
 function uncompressStream(zStream: THandle; stream: THandle): Bool;
 label
-  closeok, trycat, errhandler, errhandler_io;
+  closeok, trycat, errhandler;
+const
+  headerLen = 4;  { BZh and block size }
 var
   bzf                   : BZFILE;
   bzerr, bzerr_dummy    : Int32;
@@ -280,12 +292,20 @@ var
   nUnused               : Int32;
   unusedTmpV            : Pointer;
   unusedTmp             : PByte;
-  nw                    : SizeInt;
 begin
   Result := BZ_FALSE;
   bzf := nil;
   nUnused := 0;
   streamNo := 0;
+
+  { Keep the first header for -f so a plain input can be copied even on pipes. }
+  if forceOverwrite <> 0 then
+    while nUnused < headerLen do
+    begin
+      nread := readInput(zStream, unused[nUnused], headerLen - nUnused);
+      if nread = 0 then Break;
+      Inc(nUnused, nread);
+    end;
 
   while True do
   begin
@@ -299,10 +319,7 @@ begin
       nread := BZ2_bzRead(@bzerr, bzf, @obuf[0], 5000);
       if bzerr = BZ_DATA_ERROR_MAGIC then goto trycat;
       if ((bzerr = BZ_OK) or (bzerr = BZ_STREAM_END)) and (nread > 0) then
-      begin
-        nw := fpWrite(stream, obuf[0], nread);
-        if nw < 0 then goto errhandler_io;
-      end;
+        writeOutput(stream, @obuf[0], nread);
     end;
     if bzerr <> BZ_STREAM_END then goto errhandler;
 
@@ -321,23 +338,17 @@ begin
       Cannot use fpLSeek on pipes, so we put any peeked byte into unused[]. }
     if nUnused = 0 then
     begin
-      nread := fpRead(zStream, unused[0], 1);
-      if nread <= 0 then Break;   { EOF — done }
+      nread := readInput(zStream, unused[0], 1);
+      if nread = 0 then Break;   { EOF — done }
       nUnused := 1;
     end;
   end;   { while True }
 
 closeok:
-  if stream <> THandle(1) then
+  if srcMode = SM_F2F then
     applySavedFileAttrToOutputFile(stream);
-  if zStream <> THandle(0) then
-    fpClose(zStream);
-  if stream <> THandle(1) then
-  begin
-    fpClose(stream);
-    outputHandleJustInCase := THandle(-1);
-  end;
-  outputHandleJustInCase := THandle(-1);
+  closeInput(zStream);
+  closeOutput(stream);
   if verbosity >= 2 then
     Write(ErrOutput, #10 + '    ');
   Result := BZ_TRUE;
@@ -346,13 +357,20 @@ closeok:
 trycat:
   if forceOverwrite <> 0 then
   begin
-    fpLSeek(zStream, 0, SEEK_SET);
+    BZ2_bzReadClose(@bzerr_dummy, bzf);
+    if streamNo = 1 then
+      writeOutput(stream, @unused[0], nUnused)
+    else if fpLSeek(zStream, 0, SEEK_SET) < 0 then
+    begin
+      { A pipe cannot be rewound. Ignore garbage after completed streams. }
+      if fpGetErrno = ESysESPIPE then goto closeok;
+      ioError;
+    end;
     while True do
     begin
-      nread := fpRead(zStream, obuf[0], 5000);
-      if nread <= 0 then Break;
-      nw := fpWrite(stream, obuf[0], nread);
-      if nw < 0 then goto errhandler_io;
+      nread := readInput(zStream, obuf[0], SizeOf(obuf));
+      if nread = 0 then Break;
+      writeOutput(stream, @obuf[0], nread);
     end;
     goto closeok;
   end;
@@ -361,18 +379,14 @@ errhandler:
   BZ2_bzReadClose(@bzerr_dummy, bzf);
   case bzerr of
     BZ_CONFIG_ERROR: configError;
-    BZ_IO_ERROR:
-      begin
-      errhandler_io:
-        ioError;
-      end;
+    BZ_IO_ERROR:      ioError;
     BZ_DATA_ERROR:    crcError;
     BZ_MEM_ERROR:     outOfMemory;
     BZ_UNEXPECTED_EOF: compressedStreamEOF;
     BZ_DATA_ERROR_MAGIC:
       begin
-        if zStream <> THandle(0) then fpClose(zStream);
-        if stream  <> THandle(1) then fpClose(stream);
+        closeInput(zStream);
+        closeOutput(stream);
         if streamNo = 1 then
           Result := BZ_FALSE
         else
@@ -398,7 +412,7 @@ end;
 
 function testStream(zStream: THandle): Bool;
 label
-  errhandler, errhandler_io;
+  errhandler;
 var
   bzf                : BZFILE;
   bzerr, bzerr_dummy : Int32;
@@ -442,13 +456,13 @@ begin
     { Check for more streams; peek a byte if no unused data }
     if nUnused = 0 then
     begin
-      nrPeek := fpRead(zStream, unused[0], 1);
-      if nrPeek <= 0 then Break;   { EOF — done }
+      nrPeek := readInput(zStream, unused[0], 1);
+      if nrPeek = 0 then Break;   { EOF — done }
       nUnused := 1;
     end;
   end;
 
-  fpClose(zStream);
+  closeInput(zStream);
   if verbosity >= 2 then
     Write(ErrOutput, #10 + '    ');
   Result := BZ_TRUE;
@@ -456,15 +470,12 @@ begin
 
 errhandler:
   BZ2_bzReadClose(@bzerr_dummy, bzf);
+  if bzerr = BZ_IO_ERROR then ioError;
+  closeInput(zStream);
   if verbosity = 0 then
     Write(ErrOutput, Format('%s: %s: ', [progName, inName]));
   case bzerr of
     BZ_CONFIG_ERROR: configError;
-    BZ_IO_ERROR:
-      begin
-      errhandler_io:
-        ioError;
-      end;
     BZ_DATA_ERROR:
       begin
         Write(ErrOutput, 'data integrity (CRC) error in data' + #10);
@@ -480,7 +491,6 @@ errhandler:
       end;
     BZ_DATA_ERROR_MAGIC:
       begin
-        if zStream <> THandle(0) then fpClose(zStream);
         if streamNo = 1 then
         begin
           Write(ErrOutput, 'bad magic number (file not created by bzip2)' + #10);
@@ -629,11 +639,16 @@ end;
 { ----------------------------------------------------------- }
 
 procedure ioError;
+var
+  reason: AnsiString;
 begin
+  { A short write reported by the compression library may leave errno zero. }
+  if fpGetErrno = 0 then fpSetErrno(ESysEIO);
+  reason := my_strerror;
   Write(ErrOutput,
     Format(#10 + '%s: I/O or other error, bailing out.  Possible reason follows.' + #10,
            [progName]));
-  Write(ErrOutput, Format('%s: %s' + #10, [progName, my_strerror]));
+  Write(ErrOutput, Format('%s: %s' + #10, [progName, reason]));
   showFileNames;
   cleanUpAndFail(1);
 end;
@@ -1609,9 +1624,8 @@ begin
   copyFileName(inName,  '(none)');
   copyFileName(outName, '(none)');
 
-  { Build progName from argv[0] }
-  sArg := ParamStr(0);
-  copyFileName(progNameReally, PAnsiChar(sArg));
+  { ParamStr(0) resolves symlinks, losing the bunzip2 and bzcat aliases. }
+  copyFileName(progNameReally, argv[0]);
   progName := progNameReally;
   tmp := progNameReally;
   while tmp^ <> #0 do
