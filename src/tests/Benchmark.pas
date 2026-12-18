@@ -1,407 +1,352 @@
 {$I pasbzip2.inc}
 program Benchmark;
 
-{
-  Phase 9.1 — MB/s throughput benchmark: Pascal vs C libbz2.
-
-  For each of (compress, decompress) x (blockSize100k: 1, 5, 9) x 3 corpora:
-    - text   : 1 MB cycling printable ASCII (high compressibility)
-    - binary : 1 MB pseudo-random bytes    (low compressibility)
-    - ac     : ~1 MB bzip2-compressed random data (already-compressed; resists re-compression)
-
-  Each cell runs BENCH_ITERS back-to-back iterations for both Pascal and C.
-  Reports MB/s (input bytes throughput) and Pascal/C ratio for every row.
-  A summary table is printed at the end for recording in tasklist.md.
-}
+{ Compare the one-shot Pascal and C APIs on identical in-memory data. }
 
 uses
-  SysUtils, DateUtils,
-  pasbzip2types,
-  pasbzip2,
-  cbzip2;
+  SysUtils, Classes, BaseUnix, Linux,
+  pasbzip2types, pasbzip2tables, pasbzip2, cbzip2;
+
+type
+  TCodec = (PascalCodec, CCodec);
+  TOperation = (Compress, Decompress);
+  TSamples = array of Double;
+  TStats = record
+    Median, MadPercent: Double;
+  end;
 
 const
-  CORPUS_SIZE   = 1048576;   // 1 MB raw input for compress/decompress
-  BENCH_ITERS   = 10;        // iterations per (corpus x bs x direction) cell
-  TIE_THRESHOLD = 0.05;      // within 5% => tie
+  MiB = 1024 * 1024;
+  BlockSizes: array[0..2] of Integer = (1, 5, 9);
+  CodecNames: array[TCodec] of string = ('Pascal', 'C');
+  OperationNames: array[TOperation] of string = ('compress', 'decompress');
+  CompilerVersion = {$I %FPCVERSION%};
+  Target = {$I %FPCTARGETCPU%} + '-' + {$I %FPCTARGETOS%};
+  Build = {$IFDEF AVX2} 'AVX2' {$ELSE} 'generic' {$ENDIF};
+  ClockName = 'CLOCK_PROCESS_CPUTIME_ID';
 
 var
-  GlobalSink  : UInt32 = 0;
-  PWins       : Int32 = 0;
-  CWins       : Int32 = 0;
-  PTies       : Int32 = 0;
-  TotalRows   : Int32 = 0;
-  TotalRatio  : Double = 0.0;
+  SampleCount: Integer = 7;
+  SyntheticSize: Integer = MiB;
+  CSV: Boolean = False;
+  InputFile: string = '';
 
-// ---------------------------------------------------------------------------
-// PRNG — 32-bit LCG (same constants used throughout the test suite)
-// ---------------------------------------------------------------------------
+procedure ParseOptions;
 var
-  gSeed: UInt32;
-
-procedure SeedRng(s: UInt32); inline;
+  i, sampleOverride: Integer;
+  arg: string;
 begin
-  gSeed := s;
-end;
-
-function NextRnd: Byte; inline;
-begin
-  gSeed := gSeed * 1664525 + 1013904223;
-  NextRnd := Byte(gSeed shr 24);
-end;
-
-// ---------------------------------------------------------------------------
-// Corpus descriptors
-// ---------------------------------------------------------------------------
-type
-  TCorpus = record
-    data: PByte;
-    size: SizeInt;   // number of valid bytes in data[]
-  end;
-
-// 1 MB cycling printable ASCII (0x20 .. 0x7E)
-function MakeTextCorpus: TCorpus;
-var
-  i: SizeInt;
-begin
-  Result.size := CORPUS_SIZE;
-  Result.data := GetMem(CORPUS_SIZE + 1);
-  for i := 0 to CORPUS_SIZE - 1 do
-    Result.data[i] := Byte(Ord(' ') + (i mod (Ord('~') - Ord(' ') + 1)));
-end;
-
-// 1 MB pseudo-random bytes
-function MakeBinaryCorpus: TCorpus;
-var
-  i: SizeInt;
-begin
-  Result.size := CORPUS_SIZE;
-  Result.data := GetMem(CORPUS_SIZE + 1);
-  SeedRng($DEADBEEF);
-  for i := 0 to CORPUS_SIZE - 1 do
-    Result.data[i] := NextRnd;
-end;
-
-// "Already-compressed" corpus: compress 1 MB of random bytes with bs=9
-// and use the bzip2 output as the corpus.  The resulting data is high-entropy
-// and resists further compression, simulating a .bz2 / .mp3 / .jpg payload.
-function MakeAlreadyCompressedCorpus: TCorpus;
-var
-  src  : PByte;
-  cMax : SizeInt;
-  cLen : UInt32;
-  ret  : Int32;
-  i    : SizeInt;
-begin
-  SeedRng($C0FFEE42);
-  src := GetMem(CORPUS_SIZE + 1);
-  for i := 0 to CORPUS_SIZE - 1 do
-    src[i] := NextRnd;
-
-  cMax := CORPUS_SIZE + CORPUS_SIZE div 100 + 1024;
-  Result.data := GetMem(cMax + 1);
-  cLen := cMax;
-
-  ret := BZ2_bzBuffToBuffCompress(PChar(Result.data), @cLen,
-                                  PChar(src), CORPUS_SIZE,
-                                  9, 0, 30);
-  FreeMem(src);
-  if ret <> BZ_OK then
+  sampleOverride := 0;
+  for i := 1 to ParamCount do
   begin
-    WriteLn('WARNING: MakeAlreadyCompressedCorpus: compress failed (ret=', ret, ')');
-    FreeMem(Result.data);
-    Result.data := nil;
-    Result.size := 0;
+    arg := ParamStr(i);
+    if arg = '--help' then
+    begin
+      WriteLn('Usage: Benchmark [--quick] [--samples=N] [--csv] [FILE]');
+      WriteLn('Without FILE, benchmark the five built-in datasets.');
+      WriteLn('--quick      Use 3 samples and 128 KiB synthetic inputs.');
+      WriteLn('--samples=N  Set samples per codec (3..101, default 7). Overrides --quick count.');
+      WriteLn('--csv        Write a CSV table to stdout.');
+      Halt(0);
+    end
+    else if arg = '--quick' then
+    begin
+      SampleCount := 3;
+      SyntheticSize := 128 * 1024;
+    end
+    else if arg = '--csv' then
+      CSV := True
+    else if Pos('--samples=', arg) = 1 then
+    begin
+      sampleOverride := StrToIntDef(Copy(arg, 11), 0);
+      if (sampleOverride < 3) or (sampleOverride > 101) then
+        raise Exception.Create('Expected --samples=3..101');
+    end
+    else if (arg = '') or (arg[1] = '-') or (InputFile <> '') then
+      raise Exception.Create('Unexpected argument "' + arg + '". Try --help.')
+    else
+      InputFile := arg;
+  end;
+  if sampleOverride <> 0 then SampleCount := sampleOverride;
+end;
+
+function ReadFiles(const Paths: array of string): TBytes;
+var
+  path: string;
+  f: TFileStream;
+  offset, count: SizeInt;
+begin
+  Result := nil;
+  for path in Paths do
+  begin
+    f := TFileStream.Create(path, fmOpenRead or fmShareDenyWrite);
+    try
+      offset := Length(Result);
+      count := f.Size;
+      // FPC 3.2.2 ReadBuffer takes a signed LongInt byte count.
+      if (count <= 0) or (count > High(LongInt) - offset) then
+        raise Exception.Create('Empty or oversized input: ' + path);
+      SetLength(Result, offset + count);
+      f.ReadBuffer(Result[offset], count);
+    finally
+      f.Free;
+    end;
+  end;
+end;
+
+function Synthetic(RandomBytes: Boolean): TBytes;
+var
+  seed: UInt32;
+  i: Integer;
+begin
+  Result := nil;
+  SetLength(Result, SyntheticSize);
+  seed := $DEADBEEF;
+  for i := 0 to High(Result) do
+    if RandomBytes then
+    begin
+      seed := UInt32(QWord(seed) * 1664525 + 1013904223);
+      Result[i] := Byte(seed shr 24);
+    end
+    else
+      Result[i] := Ord(' ') + i mod 95;
+end;
+
+function InputCRC(const Data: TBytes): string;
+var
+  crc: UInt32;
+  b: Byte;
+begin
+  BZ_INITIALISE_CRC(crc);
+  for b in Data do
+    BZ_UPDATE_CRC(crc, b);
+  BZ_FINALISE_CRC(crc);
+  Result := IntToHex(crc, 8);
+end;
+
+function CpuNanoseconds: Int64;
+var
+  t: TTimeSpec;
+begin
+  if clock_gettime(CLOCK_PROCESS_CPUTIME_ID, @t) <> 0 then
+    RaiseLastOSError;
+  Result := t.tv_sec * 1000000000 + t.tv_nsec;
+end;
+
+function Median(var Values: TSamples): Double;
+var
+  i, j: Integer;
+  value: Double;
+begin
+  // Insertion sort for the short sample lists.
+  for i := 1 to High(Values) do
+  begin
+    value := Values[i];
+    j := i;
+    while (j > 0) and (Values[j - 1] > value) do
+    begin
+      Values[j] := Values[j - 1];
+      Dec(j);
+    end;
+    Values[j] := value;
+  end;
+  Result := (Values[High(Values) div 2] + Values[Length(Values) div 2]) / 2;
+end;
+
+function Summarize(var Rates: TSamples): TStats;
+var
+  i: Integer;
+begin
+  Result.Median := Median(Rates);
+  for i := 0 to High(Rates) do
+    Rates[i] := Abs(Rates[i] - Result.Median);
+  Result.MadPercent := 100 * Median(Rates) / Result.Median;
+end;
+
+function Measure(Codec: TCodec; Op: TOperation; BlockSize: Integer;
+    const Source, Expected: TBytes; var Dest: TBytes): Double;
+var
+  start, elapsed: Int64;
+  size: UInt32;
+  ret: Int32;
+  src, dst: PChar;
+begin
+  src := PChar(@Source[0]);
+  dst := PChar(@Dest[0]);
+  size := Length(Dest);
+  // Don't let a previous call's correct output hide a short write.
+  FillChar(Dest[0], size, $A5);
+  start := CpuNanoseconds;
+  if Op = Compress then
+  begin
+    if Codec = PascalCodec then
+      ret := BZ2_bzBuffToBuffCompress(dst, @size, src, Length(Source), BlockSize, 0, 30)
+    else
+      ret := cbz_bzBuffToBuffCompress(dst, @size, src, Length(Source), BlockSize, 0, 30);
   end
   else
-    Result.size := SizeInt(cLen);
-end;
-
-// ---------------------------------------------------------------------------
-// Utility: pre-compress a corpus with given block size.
-// Caller must FreeMem(cBuf) when done.
-// ---------------------------------------------------------------------------
-function PreCompress(const corpus: TCorpus; blockSize100k: Int32;
-                     out cBuf: PByte; out cSize: SizeInt): Boolean;
-var
-  cMax: SizeInt;
-  cLen: UInt32;
-  ret : Int32;
-begin
-  cMax := corpus.size + corpus.size div 100 + 1024 + 256;
-  if cMax < 1024 then cMax := 1024;
-  cBuf := GetMem(cMax + 1);
-  cLen := cMax;
-  ret := BZ2_bzBuffToBuffCompress(PChar(cBuf), @cLen,
-                                  PChar(corpus.data), corpus.size,
-                                  blockSize100k, 0, 30);
-  if ret <> BZ_OK then
   begin
-    WriteLn(Format('  PreCompress failed bs=%d ret=%d', [blockSize100k, ret]));
-    FreeMem(cBuf);
-    cBuf  := nil;
-    cSize := 0;
-    Result := False;
-    Exit;
+    if Codec = PascalCodec then
+      ret := BZ2_bzBuffToBuffDecompress(dst, @size, src, Length(Source), 0, 0)
+    else
+      ret := cbz_bzBuffToBuffDecompress(dst, @size, src, Length(Source), 0, 0);
   end;
-  cSize  := SizeInt(cLen);
-  Result := True;
+  elapsed := CpuNanoseconds - start;
+
+  if ret <> BZ_OK then
+    raise Exception.CreateFmt('%s %s returned %d', [CodecNames[Codec], OperationNames[Op], ret]);
+  if (size <> Length(Expected)) or not CompareMem(dst, @Expected[0], size) then
+    raise Exception.CreateFmt('%s %s output mismatch', [CodecNames[Codec], OperationNames[Op]]);
+  if elapsed <= 0 then
+    raise Exception.Create('CPU clock did not advance');
+  if Op = Compress then
+    Result := Length(Source) / MiB
+  else
+    Result := Length(Expected) / MiB;
+  Result := Result * 1.0e9 / elapsed;
 end;
 
-// ---------------------------------------------------------------------------
-// Record one benchmark row into the global counters + print it.
-// ---------------------------------------------------------------------------
-procedure RecordRow(const rowName: string; mbP, mbC: Double);
+procedure PrintHeader;
+begin
+  if CSV then
+    WriteLn('corpus,input_bytes,crc32_bzip2,block_size_100k,compressed_bytes,operation,',
+            'samples,pascal_median_mib_s,pascal_mad_pct,c_median_mib_s,c_mad_pct,',
+            'pascal_over_c,fpc,target,build,pascal_version,c_version,clock')
+  else
+  begin
+    WriteLn('FPC ', CompilerVersion, ' ', Target, ' ', Build,
+            ' | Pascal ', BZ2_bzlibVersion, ' | C ', cbz_bzlibVersion);
+    WriteLn(ClockName, ' | 1 warm-up + ', SampleCount, ' samples per codec, alternating order');
+    WriteLn('Median uncompressed MiB/s and relative median absolute deviation (MAD)');
+  end;
+end;
+
+procedure PrintRow(const Name, CRC: string; RawSize, PackedSize: SizeInt;
+    BlockSize: Integer; Op: TOperation; const P, C: TStats);
 var
   ratio: Double;
-  tag  : string;
 begin
-  if mbC > 0.0 then ratio := mbP / mbC
-  else ratio := 0.0;
-
-  if mbP > mbC * (1.0 + TIE_THRESHOLD) then
-  begin
-    tag := '  FASTER';
-    Inc(PWins);
-  end
-  else if mbC > mbP * (1.0 + TIE_THRESHOLD) then
-  begin
-    tag := '';
-    Inc(CWins);
-  end
+  ratio := P.Median / C.Median;
+  if CSV then
+    WriteLn(AnsiQuotedStr(Name, '"'), ',', RawSize, ',', CRC, ',', BlockSize,
+            ',', PackedSize, ',', OperationNames[Op], ',', SampleCount, ',',
+            P.Median:0:6, ',', P.MadPercent:0:4, ',', C.Median:0:6, ',',
+            C.MadPercent:0:4, ',', ratio:0:6, ',', CompilerVersion, ',', Target,
+            ',', Build, ',', BZ2_bzlibVersion, ',', cbz_bzlibVersion, ',', ClockName)
   else
-  begin
-    tag := '  TIE';
-    Inc(PTies);
-  end;
-
-  TotalRatio := TotalRatio + ratio;
-  Inc(TotalRows);
-
-  WriteLn(Format('  %-46s  C: %6.1f MB/s  Pascal: %6.1f MB/s  ratio: %.2fx%s',
-    [rowName, mbC, mbP, ratio, tag]));
+    WriteLn(Format('  %-10s %2d %11d %10.3f %6.2f%% %10.3f %6.2f%% %7.3fx',
+                   [OperationNames[Op], BlockSize, PackedSize, P.Median, P.MadPercent,
+                    C.Median, C.MadPercent, ratio]));
 end;
 
-// ---------------------------------------------------------------------------
-// Compress benchmark row
-// ---------------------------------------------------------------------------
-procedure BenchCompress(const rowName: string;
-                        const corpus: TCorpus;
-                        blockSize100k: Int32);
+procedure BenchmarkBlock(const Name, CRC: string; const Raw: TBytes; BlockSize: Integer);
 var
-  dstMax  : SizeInt;
-  dstPas  : PByte;
-  dstC    : PByte;
-  dstLen  : UInt32;
-  ret     : Int32;
-  iter    : Int32;
-  t0, t1  : TDateTime;
-  msP, msC: Int64;
-  mbP, mbC: Double;
-  sink    : UInt32;
+  reference, source, expected, dest: TBytes;
+  capacity, size: UInt32;
+  ret, i: Integer;
+  op: TOperation;
+  rates: array[TCodec] of TSamples;
+
+  procedure Sample(Codec: TCodec);
+  begin
+    rates[Codec][i] := Measure(Codec, op, BlockSize, source, expected, dest);
+  end;
+
 begin
-  if corpus.data = nil then
+  // Prepare one C stream for both decoders and all compression checks.
+  capacity := Length(Raw) + Length(Raw) div 100 + 600;
+  SetLength(reference, capacity);
+  size := capacity;
+  ret := cbz_bzBuffToBuffCompress(PChar(@reference[0]), @size, PChar(@Raw[0]),
+                                 Length(Raw), BlockSize, 0, 30);
+  if (ret <> BZ_OK) or (size = 0) or (size > capacity) then
+    raise Exception.CreateFmt('Invalid C reference stream (status %d)', [ret]);
+  SetLength(reference, size);
+  SetLength(rates[PascalCodec], SampleCount);
+  SetLength(rates[CCodec], SampleCount);
+  for op := Low(TOperation) to High(TOperation) do
   begin
-    WriteLn(Format('  SKIP %-46s (corpus unavailable)', [rowName]));
-    Exit;
-  end;
-
-  dstMax := corpus.size + corpus.size div 100 + 1024 + 256;
-  if dstMax < 1024 then dstMax := 1024;
-  dstPas := GetMem(dstMax + 1);
-  dstC   := GetMem(dstMax + 1);
-  sink   := 0;
-
-  // Pascal
-  t0 := Now;
-  for iter := 1 to BENCH_ITERS do
-  begin
-    dstLen := dstMax;
-    ret := BZ2_bzBuffToBuffCompress(PChar(dstPas), @dstLen,
-                                    PChar(corpus.data), corpus.size,
-                                    blockSize100k, 0, 30);
-    if ret <> BZ_OK then
-      WriteLn(Format('  WARN Pascal compress iter=%d ret=%d', [iter, ret]));
-    sink := sink xor PUInt32(dstPas)^;
-  end;
-  t1 := Now;
-  msP := MillisecondsBetween(t1, t0);
-
-  // C reference
-  t0 := Now;
-  for iter := 1 to BENCH_ITERS do
-  begin
-    dstLen := dstMax;
-    ret := cbz_bzBuffToBuffCompress(PChar(dstC), @dstLen,
-                                    PChar(corpus.data), corpus.size,
-                                    blockSize100k, 0, 30);
-    if ret <> BZ_OK then
-      WriteLn(Format('  WARN C compress iter=%d ret=%d', [iter, ret]));
-    sink := sink xor PUInt32(dstC)^;
-  end;
-  t1 := Now;
-  msC := MillisecondsBetween(t1, t0);
-
-  GlobalSink := GlobalSink xor sink;
-
-  if msP > 0 then mbP := (Double(corpus.size) * BENCH_ITERS / 1048576.0) / (msP / 1000.0)
-  else mbP := 9999.9;
-  if msC > 0 then mbC := (Double(corpus.size) * BENCH_ITERS / 1048576.0) / (msC / 1000.0)
-  else mbC := 9999.9;
-
-  RecordRow(rowName, mbP, mbC);
-
-  FreeMem(dstPas);
-  FreeMem(dstC);
-end;
-
-// ---------------------------------------------------------------------------
-// Decompress benchmark row
-// Pre-compresses the corpus, then times repeated decompression back.
-// Throughput is reported in terms of the original (decompressed) bytes.
-// ---------------------------------------------------------------------------
-procedure BenchDecompress(const rowName: string;
-                          const corpus: TCorpus;
-                          blockSize100k: Int32);
-var
-  cBuf        : PByte;
-  cSize       : SizeInt;
-  dstPas, dstC: PByte;
-  dstLen      : UInt32;
-  dstMax      : SizeInt;
-  ret         : Int32;
-  iter        : Int32;
-  t0, t1      : TDateTime;
-  msP, msC    : Int64;
-  mbP, mbC    : Double;
-  sink        : UInt32;
-begin
-  if corpus.data = nil then
-  begin
-    WriteLn(Format('  SKIP %-46s (corpus unavailable)', [rowName]));
-    Exit;
-  end;
-
-  if not PreCompress(corpus, blockSize100k, cBuf, cSize) then
-  begin
-    WriteLn(Format('  SKIP %-46s (pre-compress failed)', [rowName]));
-    Exit;
-  end;
-
-  dstMax := corpus.size + 1024;
-  dstPas := GetMem(dstMax + 1);
-  dstC   := GetMem(dstMax + 1);
-  sink   := 0;
-
-  // Pascal
-  t0 := Now;
-  for iter := 1 to BENCH_ITERS do
-  begin
-    dstLen := dstMax;
-    ret := BZ2_bzBuffToBuffDecompress(PChar(dstPas), @dstLen,
-                                      PChar(cBuf), cSize, 0, 0);
-    if ret <> BZ_OK then
-      WriteLn(Format('  WARN Pascal decompress iter=%d ret=%d', [iter, ret]));
-    sink := sink xor PUInt32(dstPas)^;
-  end;
-  t1 := Now;
-  msP := MillisecondsBetween(t1, t0);
-
-  // C reference
-  t0 := Now;
-  for iter := 1 to BENCH_ITERS do
-  begin
-    dstLen := dstMax;
-    ret := cbz_bzBuffToBuffDecompress(PChar(dstC), @dstLen,
-                                      PChar(cBuf), cSize, 0, 0);
-    if ret <> BZ_OK then
-      WriteLn(Format('  WARN C decompress iter=%d ret=%d', [iter, ret]));
-    sink := sink xor PUInt32(dstC)^;
-  end;
-  t1 := Now;
-  msC := MillisecondsBetween(t1, t0);
-
-  GlobalSink := GlobalSink xor sink;
-
-  if msP > 0 then mbP := (Double(corpus.size) * BENCH_ITERS / 1048576.0) / (msP / 1000.0)
-  else mbP := 9999.9;
-  if msC > 0 then mbC := (Double(corpus.size) * BENCH_ITERS / 1048576.0) / (msC / 1000.0)
-  else mbC := 9999.9;
-
-  RecordRow(rowName, mbP, mbC);
-
-  FreeMem(cBuf);
-  FreeMem(dstPas);
-  FreeMem(dstC);
-end;
-
-// ---------------------------------------------------------------------------
-// Main
-// ---------------------------------------------------------------------------
-const
-  BS_NAMES  : array[0..2] of string = ('bs1', 'bs5', 'bs9');
-  BS_VALUES : array[0..2] of Int32  = (1, 5, 9);
-
-var
-  textCorpus  : TCorpus;
-  binCorpus   : TCorpus;
-  acCorpus    : TCorpus;
-  bi          : Integer;
-  avgRatio    : Double;
-begin
-  WriteLn('=== pas-bzip2 Benchmark (Phase 9.1) ===');
-  WriteLn(Format('Corpora: %d MB each; %d iterations per cell.',
-    [CORPUS_SIZE div 1048576, BENCH_ITERS]));
-  WriteLn('Throughput = original (uncompressed) bytes per second.');
-  WriteLn;
-
-  WriteLn('Building corpora...');
-  textCorpus := MakeTextCorpus;
-  binCorpus  := MakeBinaryCorpus;
-  acCorpus   := MakeAlreadyCompressedCorpus;
-  WriteLn(Format('  text:               %d bytes', [textCorpus.size]));
-  WriteLn(Format('  binary:             %d bytes', [binCorpus.size]));
-  WriteLn(Format('  already-compressed: %d bytes', [acCorpus.size]));
-  WriteLn;
-
-  // ---- Compress -----------------------------------------------------------
-  WriteLn('--- COMPRESS ---');
-  for bi := 0 to 2 do
-  begin
-    BenchCompress('compress text   ' + BS_NAMES[bi], textCorpus, BS_VALUES[bi]);
-    BenchCompress('compress binary ' + BS_NAMES[bi], binCorpus,  BS_VALUES[bi]);
-    BenchCompress('compress ac     ' + BS_NAMES[bi], acCorpus,   BS_VALUES[bi]);
-  end;
-  WriteLn;
-
-  // ---- Decompress ---------------------------------------------------------
-  WriteLn('--- DECOMPRESS ---');
-  for bi := 0 to 2 do
-  begin
-    BenchDecompress('decompress text   ' + BS_NAMES[bi], textCorpus, BS_VALUES[bi]);
-    BenchDecompress('decompress binary ' + BS_NAMES[bi], binCorpus,  BS_VALUES[bi]);
-    BenchDecompress('decompress ac     ' + BS_NAMES[bi], acCorpus,   BS_VALUES[bi]);
-  end;
-  WriteLn;
-
-  // ---- Summary ------------------------------------------------------------
-  WriteLn(Format('Pascal faster: %d  |  C faster: %d  |  Ties (<%d%%): %d',
-    [PWins, CWins, Round(TIE_THRESHOLD * 100), PTies]));
-  if TotalRows > 0 then
-  begin
-    avgRatio := TotalRatio / TotalRows;
-    if avgRatio >= 1.0 then
-      WriteLn(Format('Average Pascal/C ratio: %.2fx faster (arithmetic mean, %d rows)',
-        [avgRatio, TotalRows]))
+    if op = Compress then
+    begin
+      source := Raw;
+      expected := reference;
+      SetLength(dest, capacity);
+    end
     else
-      WriteLn(Format('Average Pascal/C ratio: %.2fx slower (arithmetic mean, %d rows)',
-        [1.0 / avgRatio, TotalRows]));
+    begin
+      source := reference;
+      expected := Raw;
+      SetLength(dest, Length(Raw));
+    end;
+    Measure(PascalCodec, op, BlockSize, source, expected, dest);
+    Measure(CCodec, op, BlockSize, source, expected, dest);
+    for i := 0 to SampleCount - 1 do
+      if Odd(i) then
+      begin
+        Sample(CCodec);
+        Sample(PascalCodec);
+      end
+      else
+      begin
+        Sample(PascalCodec);
+        Sample(CCodec);
+      end;
+    PrintRow(Name, CRC, Length(Raw), size, BlockSize, op,
+             Summarize(rates[PascalCodec]), Summarize(rates[CCodec]));
   end;
-  WriteLn(Format('GlobalSink = %u (prevents dead-code elimination)', [GlobalSink]));
+end;
 
-  // ---- Free corpora -------------------------------------------------------
-  FreeMem(textCorpus.data);
-  FreeMem(binCorpus.data);
-  if acCorpus.data <> nil then
-    FreeMem(acCorpus.data);
+procedure BenchmarkCorpus(const Name: string; const Data: TBytes);
+var
+  blockSize: Integer;
+  crc: string;
+begin
+  crc := InputCRC(Data);
+  if not CSV then
+  begin
+    WriteLn;
+    WriteLn(Name, ' | ', Length(Data), ' bytes | CRC-32/BZIP2 ', crc);
+    WriteLn('  Operation  BS  Compressed     Pascal     MAD          C     MAD      P/C');
+  end;
+  for blockSize in BlockSizes do
+    try
+      BenchmarkBlock(Name, crc, Data, blockSize);
+    except
+      on e: Exception do
+        raise Exception.CreateFmt('%s block size %d: %s', [Name, blockSize, e.Message]);
+    end;
+end;
+
+procedure Run;
+var
+  src, vectors: string;
+begin
+  ParseOptions;
+  PrintHeader;
+  if InputFile <> '' then
+  begin
+    BenchmarkCorpus(InputFile, ReadFiles([InputFile]));
+    Exit;
+  end;
+
+  src := ExpandFileName(ExtractFilePath(ParamStr(0)) + '../src/');
+  vectors := src + 'tests/vectors/';
+  BenchmarkCorpus('source', ReadFiles([src + 'pasbzip2.pas', src + 'pasbzip2blocksort.pas',
+                                      src + 'pasbzip2compress.pas', src + 'pasbzip2decompress.pas']));
+  BenchmarkCorpus('dvi', ReadFiles([vectors + 'sample1.ref', vectors + 'sample2.ref']));
+  BenchmarkCorpus('bz2', ReadFiles([vectors + 'sample1.bz2', vectors + 'sample2.bz2']));
+  BenchmarkCorpus('ascii', Synthetic(False));
+  BenchmarkCorpus('random', Synthetic(True));
+end;
+
+begin
+  try
+    Run;
+  except
+    on e: Exception do
+    begin
+      WriteLn(StdErr, 'Benchmark failed: ', e.Message);
+      Halt(1);
+    end;
+  end;
 end.

@@ -11,6 +11,7 @@ uses
   pasbzip2,
   pasbzip2types,
   BaseUnix,
+  InitC,
   Unix,
   SysUtils;
 
@@ -24,6 +25,8 @@ function  fchmod(fd: cint; mode: mode_t): cint; cdecl; external 'c';
 function  fchown(fd: cint; owner: uid_t; grp: gid_t): cint; cdecl; external 'c';
 function  c_strerror(errnum: cint): PAnsiChar; cdecl; external 'c' name 'strerror';
 function  isatty(fd: cint): cint; cdecl; external 'c';
+function  snprintf(buf: PAnsiChar; size: SizeUInt; fmt: PAnsiChar): cint;
+          cdecl; varargs; external 'c';
 
 { ----------------------------------------------------------- }
 { --- Constants                                           --- }
@@ -98,6 +101,11 @@ var
 
   outputHandleJustInCase: THandle;
   workFactor            : Int32;
+
+  { C's unexpected-EOF diagnostic calls perror after a successful read.
+    Save the last failed file/terminal probe separately, since successful
+    FPC calls can clear errno and real I/O failures need their own errno. }
+  eofHintErrno          : cint = 0;
 
   fileMetaInfo          : Stat;
 
@@ -184,7 +192,11 @@ var
   retVal: cint;
 begin
   retVal := fchmod(cint(fd), fileMetaInfo.st_mode);
-  if retVal <> 0 then ioError;
+  if retVal <> 0 then
+  begin
+    fpSetErrno(fpGetCErrno);
+    ioError;
+  end;
   { fchown may fail with EPERM — ignore it (same as C version) }
   fchown(cint(fd), fileMetaInfo.st_uid, fileMetaInfo.st_gid);
 end;
@@ -205,7 +217,7 @@ var
   bzerr, bzerr_dummy                   : Int32;
   nbytes_in, nbytes_out                : UInt64;
   nbytes_in_d, nbytes_out_d            : Double;
-  buf_nin, buf_nout                    : AnsiString;
+  summary                              : array[0..255] of AnsiChar;
   nread                                : SizeInt;
 begin
   bzf := nil;
@@ -245,15 +257,12 @@ begin
       nbytes_out := (UInt64(nbytes_out_hi32) shl 32) or UInt64(nbytes_out_lo32);
       nbytes_in_d  := nbytes_in;
       nbytes_out_d := nbytes_out;
-      buf_nin  := IntToStr(nbytes_in);
-      buf_nout := IntToStr(nbytes_out);
-      Write(ErrOutput,
-        Format('%6.3f:1, %6.3f bits/byte, %5.2f%% saved, %s in, %s out.' + #10,
-          [ nbytes_in_d / nbytes_out_d,
-            (8.0 * nbytes_out_d) / nbytes_in_d,
-            100.0 * (1.0 - nbytes_out_d / nbytes_in_d),
-            buf_nin,
-            buf_nout ]));
+      { Match printf's rounding of halfway cases such as 75.625% saved. }
+      snprintf(@summary[0], SizeOf(summary), '%6.3f:1, %6.3f bits/byte, %5.2f%% saved, ',
+               nbytes_in_d / nbytes_out_d,
+               (8.0 * nbytes_out_d) / nbytes_in_d,
+               100.0 * (1.0 - nbytes_out_d / nbytes_in_d));
+      WriteLn(ErrOutput, summary, nbytes_in, ' in, ', nbytes_out, ' out.');
     end;
   end;
 
@@ -627,7 +636,7 @@ begin
       Format(#10 + '%s: Compressed file ends unexpectedly;' + #10 + #9 +
              'perhaps it is corrupted?  *Possible* reason follows.' + #10,
              [progName]));
-    Write(ErrOutput, Format('%s: %s' + #10, [progName, my_strerror]));
+    Write(ErrOutput, Format('%s: %s' + #10, [progName, c_strerror(eofHintErrno)]));
     showFileNames;
     cadvise;
   end;
@@ -804,6 +813,7 @@ begin
   fd := fpOpen(name, O_RDONLY);
   if fd < 0 then
   begin
+    eofHintErrno := fpGetErrno;
     Result := BZ_FALSE;
     Exit;
   end;
@@ -1234,6 +1244,7 @@ begin
           setExit(1);
           Exit;
         end;
+        eofHintErrno := fpGetCErrno;
       end;
     SM_F2O:
       begin

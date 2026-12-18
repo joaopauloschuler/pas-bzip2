@@ -1,0 +1,42 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: Generic Pascal
+            flags: ''
+          - build: AVX2
+            flags: -dAVX2 -CfAVX2 -CpCOREI -OpCOREI
+    steps:
+      - name: Check out Pascal sources
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: pas-bzip2
+          persist-credentials: false
+      - name: Check out bzip2 1.1.0 C reference
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: libarchive/bzip2
+          ref: 1ea1ac188ad4b9cb662e3f8314673c63df95a589
+          path: bzip2
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential fp-compiler python3 strace
+          # Fail if the CLI close-error test would skip for lack of ptrace.
+          strace -qq -e trace=none true
+      - name: Build and run all tests
+        working-directory: pas-bzip2
+        run: src/tests/build.sh --test ${{ matrix.flags }}

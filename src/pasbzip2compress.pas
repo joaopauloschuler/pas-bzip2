@@ -519,7 +519,7 @@ begin
   FillChar(pos,  SizeOf(pos),  0);
 
   if s^.verbosity >= 3 then
-    WriteLn(StdErr, Format('      %d in block, %d after MTF & 1-2 coding, %d+2 syms in use',
+    WriteLn(ErrOutput, Format('      %d in block, %d after MTF & 1-2 coding, %d+2 syms in use',
       [s^.nblock, s^.nMTF, s^.nInUse]));
 
   alphaSize := s^.nInUse + 2;
@@ -556,7 +556,7 @@ begin
     end;
 
     if s^.verbosity >= 3 then
-      WriteLn(StdErr, Format('      initial group %d, [%d .. %d], has %d syms (%4.1f%%)',
+      WriteLn(ErrOutput, Format('      initial group %d, [%d .. %d], has %d syms (%4.1f%%)',
         [nPart, gs, ge, aFreq, (100.0 * aFreq) / s^.nMTF]));
 
     for v := 0 to alphaSize - 1 do
@@ -640,10 +640,10 @@ begin
     end; // while True (group loop)
 
     if s^.verbosity >= 3 then begin
-      Write(StdErr, Format('      pass %d: size is %d, grp uses are ', [iter + 1, totc div 8]));
+      Write(ErrOutput, '      pass ', iter + 1, ': size is ', totc div 8, ', grp uses are ');
       for t := 0 to nGroups - 1 do
-        Write(StdErr, Format('%d ', [fave[t]]));
-      WriteLn(StdErr);
+        Write(ErrOutput, fave[t], ' ');
+      WriteLn(ErrOutput);
     end;
 
     // Recompute tables from accumulated frequencies
@@ -700,7 +700,7 @@ begin
         if s^.inUse[i * 16 + j] <> 0 then bsW(s, 1, 1) else bsW(s, 1, 0);
 
   if s^.verbosity >= 3 then
-    Write(StdErr, Format('      bytes: mapping %d, ', [s^.numZ - nBytes]));
+    Write(ErrOutput, '      bytes: mapping ', s^.numZ - nBytes, ', ');
 
   // Selectors
   nBytes := s^.numZ;
@@ -711,7 +711,7 @@ begin
     bsW(s, 1, 0);
   end;
   if s^.verbosity >= 3 then
-    Write(StdErr, Format('selectors %d, ', [s^.numZ - nBytes]));
+    Write(ErrOutput, 'selectors ', s^.numZ - nBytes, ', ');
 
   // Coding tables
   nBytes := s^.numZ;
@@ -726,7 +726,7 @@ begin
   end;
 
   if s^.verbosity >= 3 then
-    Write(StdErr, Format('code lengths %d, ', [s^.numZ - nBytes]));
+    Write(ErrOutput, 'code lengths ', s^.numZ - nBytes, ', ');
 
   // Block data proper
   nBytes  := s^.numZ;
@@ -758,7 +758,7 @@ begin
   AssertH(Bool(Ord(selCtr = nSelectors)), 3007);
 
   if s^.verbosity >= 3 then
-    WriteLn(StdErr, Format('codes %d', [s^.numZ - nBytes]));
+    WriteLn(ErrOutput, 'codes ', s^.numZ - nBytes);
 end;
 
 // ---------------------------------------------------------------------------
@@ -773,8 +773,8 @@ begin
     if s^.blockNo > 1 then s^.numZ := 0;
 
     if s^.verbosity >= 2 then
-      WriteLn(StdErr, Format('    block %d: crc = 0x%08x, combined CRC = 0x%08x, size = %d',
-        [s^.blockNo, s^.blockCRC, s^.combinedCRC, s^.nblock]));
+      WriteLn(ErrOutput, '    block ', s^.blockNo, ': crc = 0x', LowerCase(HexStr(s^.blockCRC, 8)),
+              ', combined CRC = 0x', LowerCase(HexStr(s^.combinedCRC, 8)), ', size = ', s^.nblock);
 
     BZ2_blockSort(s);
   end;
@@ -816,7 +816,7 @@ begin
     bsPutUChar(s, $50); bsPutUChar(s, $90);
     bsPutUInt32(s, s^.combinedCRC);
     if s^.verbosity >= 2 then
-      WriteLn(StdErr, Format('    final combined CRC = 0x%08x', [s^.combinedCRC]));
+      Write(ErrOutput, '    final combined CRC = 0x', LowerCase(HexStr(s^.combinedCRC, 8)), #10'   ');
     bsFinishWrite(s);
   end;
 end;
