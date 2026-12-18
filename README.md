@@ -103,7 +103,7 @@ function BZ2_bzlibVersion: PChar;   // returns '1.1.0'
 │       ├── <a href="src/tests/TestCrossCompat.pas">TestCrossCompat.pas</a>    # Pascal→C decompress and C→Pascal decompress
 │       ├── <a href="src/tests/Benchmark.pas">Benchmark.pas</a>          # MB/s throughput: Pascal vs C for compress + decompress
 │       ├── <a href="src/tests/test_cli.py">test_cli.py</a>            # CLI I/O, verbose output and symlink regression tests
-│       └── <a href="src/tests/build.sh">build.sh</a>               # Build the CLI, tests, and benchmark
+│       └── <a href="src/tests/build.sh">build.sh</a>               # Build the CLI, tests and benchmark or run the suite
 ├── <a href="bin/">bin/</a>
 ├── <a href="install_dependencies.sh">install_dependencies.sh</a>        # Install FPC, GCC, and other dependencies
 └── <a href="README.md">README.md</a>
@@ -145,16 +145,16 @@ bin/bunzip2 -c example.txt.bz2            # decompress to stdout
 
 ## Running the Tests
 
+GitHub Actions runs the full suite on every push and pull request. CI uses the [bzip2 1.1.0 reference at `1ea1ac1`](https://github.com/libarchive/bzip2/tree/1ea1ac188ad4b9cb662e3f8314673c63df95a589) in `../bzip2/`. On Ubuntu 24.04, install the build and test dependencies with `sudo apt-get install build-essential fp-compiler python3 strace`.
+
+Run either configuration locally from the repository root. The AVX2 build requires an AVX2-capable host.
+
 ```bash
-bin/TestCRC
-bin/TestHuffman
-bin/TestBzOpen
-bin/TestRoundTrip
-bin/TestReferenceVectors
-bin/TestBitExactness
-bin/TestCrossCompat
-python3 src/tests/test_cli.py
+src/tests/build.sh --test
+src/tests/build.sh --test -dAVX2 -CfAVX2 -CpCOREI -OpCOREI
 ```
+
+Each command rebuilds the CLI and every `src/tests/Test*.pas` program, then runs the Pascal tests and `python3 src/tests/test_cli.py`. The benchmark is separate. To rerun an individual Pascal test, invoke its binary directly, for example `bin/TestCRC`.
 
 | Test | What it checks |
 |------|----------------|

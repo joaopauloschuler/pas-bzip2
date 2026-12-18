@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: build.sh [--cli-only] [FPC flags...]
+# Usage: build.sh [--cli-only | --test] [FPC flags...]
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -16,6 +16,7 @@ cd "$BUILD_DIR"
 # left compiled files next to the sources.
 ln -s "$SRC_DIR"/*.pas "$SRC_DIR/pasbzip2.inc" .
 programs=(bzip2)
+run_tests=false
 if [[ ${1:-} == --cli-only ]]; then
   shift
 else
@@ -33,13 +34,24 @@ else
   gcc -O2 -c *.c
   ar rcs libpasbzip2_ref.a *.o
 
-  programs+=(TestCRC TestHuffman TestBzOpen TestRoundTrip TestReferenceVectors
-             TestBitExactness TestCrossCompat Benchmark)
   ln -s "$SRC_DIR"/tests/*.pas .
+  test_sources=(Test*.pas)
+  tests=("${test_sources[@]%.pas}")
+  programs+=("${tests[@]}")
+  if [[ ${1:-} == --test ]]; then
+    shift
+    run_tests=true
+  else
+    programs+=(Benchmark)
+  fi
 fi
 
 for flag in "$@"; do
   if [[ ${flag,,} == -davx2 ]]; then
+    if "$run_tests" && ! grep -qw avx2 /proc/cpuinfo; then
+      echo "AVX2 support is required to run this build" >&2
+      exit 1
+    fi
     echo "Assembling x86-64 routines for AVX2"
     for name in pasbzip2generatemtf pasbzip2maingtu; do
       as -o "$name.o" "$SRC_DIR/$name.s"
@@ -56,3 +68,14 @@ mv "${programs[@]}" "$BIN_DIR/"
 ln -sfn bzip2 "$BIN_DIR/bunzip2"
 ln -sfn bzip2 "$BIN_DIR/bzcat"
 echo "Build complete in $BIN_DIR"
+
+if "$run_tests"; then
+  cd "$ROOT_DIR"
+  status=0
+  for name in "${tests[@]}"; do
+    echo "Running $name"
+    "$BIN_DIR/$name" || status=1
+  done
+  python3 src/tests/test_cli.py -v || status=1
+  exit "$status"
+fi
