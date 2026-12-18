@@ -156,9 +156,7 @@ procedure generateMTFNonMatch(yy: PUChar; ll_i: UChar;
                               mtfv: PUInt16; mtfFreq: PInt32;
                               var wr: Int32; var zPend: Int32);
 var
-  rtmp, rtmp2 : UChar;
-  ryy_j       : PUChar;
-  j           : Int32;
+  j: Int32;
 begin
   if zPend > 0 then begin
     Dec(zPend);
@@ -176,17 +174,16 @@ begin
     zPend := 0;
   end;
 
-  rtmp  := yy[1];
-  yy[1] := yy[0];
-  ryy_j := yy + 1;
-  while ll_i <> rtmp do begin
-    Inc(ryy_j);
-    rtmp2  := rtmp;
-    rtmp   := ryy_j^;
-    ryy_j^ := rtmp2;
+  // The target is in the active prefix of yy. Keep the common swap
+  // cheap, then let the RTL find the first match and shift the prefix.
+  if yy[1] = ll_i then begin
+    j := 1;
+    yy[1] := yy[0];
+  end else begin
+    j := 2 + IndexByte(yy[2], 254, ll_i);
+    Move(yy[0], yy[1], j);
   end;
-  yy[0] := rtmp;
-  j := ryy_j - yy;
+  yy[0] := ll_i;
   mtfv[wr] := UInt16(j + 1); Inc(wr);
   Inc(mtfFreq[j + 1]);
 end;

@@ -197,29 +197,38 @@ PASBZIP2COMPRESS_$$_GENERATEMTFVALUES$PESTATE:
 	movl	$0, 260(%rsp)
 
 .Lno_zpend:
-	/* --- MTF rotation: bubble ll_i (r10b) to yy[0] --- */
-	movb	1(%rsp), %cl            /* rtmp = yy[1] */
-	movb	(%rsp), %al
-	movb	%al, 1(%rsp)            /* yy[1] = yy[0] */
-	leaq	1(%rsp), %rax           /* ryy_j = &yy[1] */
-	cmpb	%r10b, %cl              /* already found at position 1? */
-	je	.Lrotate_done
-
-	.balign 8, 0x90
+	/* Shift the prefix in 16-byte chunks.  PALIGNR prepends the
+	   previous chunk's last byte, starting with ll_i for yy[0]. */
+	vmovd	%r10d, %xmm0
+	vpbroadcastb %xmm0, %xmm0
+	vmovdqa	%xmm0, %xmm3
+	xorl	%eax, %eax
+	.balign 16, 0x90
 .Lrotate_loop:
-	incq	%rax                    /* ryy_j++ */
-	movb	%cl, %r11b              /* rtmp2 = rtmp */
-	movb	(%rax), %cl             /* rtmp = *ryy_j */
-	movb	%r11b, (%rax)           /* *ryy_j = rtmp2 (shift previous into current slot) */
-	cmpb	%r10b, %cl
-	jne	.Lrotate_loop
+	vmovdqu	(%rsp,%rax), %xmm1
+	vpcmpeqb %xmm0, %xmm1, %xmm2
+	vpmovmskb %xmm2, %ecx
+	vpalignr $15, %xmm3, %xmm1, %xmm4
+	testl	%ecx, %ecx
+	jnz	.Lrotate_last
+	vmovdqu	%xmm4, (%rsp,%rax)
+	vmovdqa	%xmm1, %xmm3
+	addl	$16, %eax
+	jmp	.Lrotate_loop
 
-.Lrotate_done:
-	movb	%cl, (%rsp)             /* yy[0] = rtmp (= ll_i) */
-	movb	%cl, %r15b              /* update yy[0] cache */
+.Lrotate_last:
+	/* ll_i is in the active prefix.  Use the first match (padding
+	   may also contain zero).  Keep all later bytes unchanged. */
+	bsfl	%ecx, %ecx
+	vmovd	%ecx, %xmm2
+	vpbroadcastb %xmm2, %xmm2
+	vmovdqa	.Llanes(%rip), %xmm5
+	vpcmpgtb %xmm2, %xmm5, %xmm2
+	vpblendvb %xmm2, %xmm1, %xmm4, %xmm4
+	vmovdqu %xmm4, (%rsp,%rax)
+	movb	%r10b, %r15b            /* update yy[0] cache */
+	addl	%ecx, %eax              /* j = chunk start + matching lane */
 
-	/* j = ryy_j - &yy[0]; emit mtfv[wr] = j+1, mtfFreq[j+1]++ */
-	subq	%rsp, %rax              /* j = rax - rsp (byte offset in yy) */
 	movslq	256(%rsp), %rcx        /* wr */
 	leal	1(%eax), %esi           /* j+1 (fits in 16 bits: 1..256) */
 	movw	%si, (%r14,%rcx,2)      /* mtfv[wr] = j+1 */
@@ -293,6 +302,11 @@ PASBZIP2COMPRESS_$$_GENERATEMTFVALUES$PESTATE:
 	ret
 
 	.size	PASBZIP2COMPRESS_$$_GENERATEMTFVALUES$PESTATE, . - PASBZIP2COMPRESS_$$_GENERATEMTFVALUES$PESTATE
+
+	.section .rodata
+	.balign 16
+.Llanes:
+	.byte 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 
 /* Mark stack as non-executable */
 	.section .note.GNU-stack,"",@progbits
