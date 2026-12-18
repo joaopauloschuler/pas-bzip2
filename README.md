@@ -91,16 +91,19 @@ function BZ2_bzlibVersion: PChar;   // returns '1.1.0'
 │   ├── <a href="src/pasbzip2compress.pas">pasbzip2compress.pas</a>       # BZ2_compressBlock, bit-stream writer, MTF, sendMTFValues
 │   ├── <a href="src/pasbzip2decompress.pas">pasbzip2decompress.pas</a>     # BZ2_decompress state machine, makeMaps_d, indexIntoF
 │   ├── <a href="src/pasbzip2.pas">pasbzip2.pas</a>               # Public API: stream lifecycle, buffer wrappers, stdio
+│   ├── <a href="src/bzip2.pas">bzip2.pas</a>                  # Command-line compressor and decompressor
 │   ├── <a href="src/cbzip2.pas">cbzip2.pas</a>                 # External cdecl declarations of C reference (cbz_* aliases)
 │   └── <a href="src/tests/">tests/</a>
 │       ├── <a href="src/tests/TestCRC.pas">TestCRC.pas</a>            # Validate BZ2_crc32Table against C libbz2
 │       ├── <a href="src/tests/TestHuffman.pas">TestHuffman.pas</a>        # Unit tests for Huffman primitives
+│       ├── <a href="src/tests/TestBzOpen.pas">TestBzOpen.pas</a>         # File modes and descriptor handling
 │       ├── <a href="src/tests/TestRoundTrip.pas">TestRoundTrip.pas</a>      # Compress → decompress, verify recovery
 │       ├── <a href="src/tests/TestReferenceVectors.pas">TestReferenceVectors.pas</a>  # Decompress sample{1,2,3}.bz2 → byte-exact match
 │       ├── <a href="src/tests/TestBitExactness.pas">TestBitExactness.pas</a>   # Pascal compress output == C libbz2 compress output
 │       ├── <a href="src/tests/TestCrossCompat.pas">TestCrossCompat.pas</a>    # Pascal→C decompress and C→Pascal decompress
 │       ├── <a href="src/tests/Benchmark.pas">Benchmark.pas</a>          # MB/s throughput: Pascal vs C for compress + decompress
-│       └── <a href="src/tests/build.sh">build.sh</a>               # Build libbz2.so from ../bzip2/ + all Pascal test binaries
+│       ├── <a href="src/tests/test_cli.py">test_cli.py</a>            # CLI I/O, verbose output and symlink regression tests
+│       └── <a href="src/tests/build.sh">build.sh</a>               # Build the CLI, tests, and benchmark
 ├── <a href="bin/">bin/</a>
 ├── <a href="install_dependencies.sh">install_dependencies.sh</a>        # Install FPC, GCC, and other dependencies
 └── <a href="README.md">README.md</a>
@@ -108,51 +111,66 @@ function BZ2_bzlibVersion: PChar;   // returns '1.1.0'
 
 ## Requirements
 
-- **Free Pascal Compiler** (FPC) 3.2.2 or later
-- **GCC** (to compile the C reference libbz2.so for testing/benchmarking only)
-- **bzip2 C source** cloned alongside this repository at `../bzip2/`
-- **x86_64 Linux**
+- x86_64 Linux with Bash, GNU binutils and Free Pascal Compiler (FPC) 3.2.2 or later
+- For the comparison tests and benchmark, GCC and the [bzip2 C source](https://github.com/libarchive/bzip2) version 1.1.0 at `../bzip2/`
+- For the CLI tests, Python 3 with the `bz2` module. The close-error test also needs `strace` and permission to trace child processes.
 
 ## Building
 
+Run the commands below from the repository root. The default build uses generic Pascal and puts the CLI, tests and benchmark in `bin/`.
+
 ```bash
-cd src/tests
-bash build.sh
+src/tests/build.sh
 ```
 
-This builds `libbz2.so` from `../bzip2/` (once, if not present) and compiles all Pascal test and benchmark binaries into `bin/`.
+Each full build compiles a private static archive from `../bzip2/` for the C comparisons. The tests and benchmark run without `LD_LIBRARY_PATH`. To build just the CLI without GCC or the sibling checkout, run `src/tests/build.sh --cli-only`.
 
-To enable AVX2 and tune for a modern Intel/AMD core:
+On an AVX2-capable host, enable the hand-written x86-64 assembly routines and CPU tuning with the following flags. You can switch back by rerunning the default command. Each build uses a fresh directory for intermediate files.
 
 ```bash
-bash build.sh -dAVX2 -CfAVX2 -CpCOREI -OpCOREI
+src/tests/build.sh -dAVX2 -CfAVX2 -CpCOREI -OpCOREI
+```
+
+## Using the CLI
+
+The build creates `bin/bunzip2` and `bin/bzcat` as relative symlinks to `bin/bzip2`. For file operations, use `-k` to keep the input. By default, successful compression and decompression replace the input file.
+
+```bash
+bin/bzip2 --help
+printf 'hello\n' | bin/bzip2 -c | bin/bzcat
+bin/bzip2 -k example.txt                  # create example.txt.bz2
+bin/bzip2 -t example.txt.bz2              # test archive integrity
+bin/bunzip2 -c example.txt.bz2            # decompress to stdout
 ```
 
 ## Running the Tests
 
 ```bash
-SRC=$PWD/src
-LD_LIBRARY_PATH=$SRC bin/TestCRC
-LD_LIBRARY_PATH=$SRC bin/TestHuffman
-LD_LIBRARY_PATH=$SRC bin/TestRoundTrip
-LD_LIBRARY_PATH=$SRC bin/TestReferenceVectors
-LD_LIBRARY_PATH=$SRC bin/TestBitExactness
-LD_LIBRARY_PATH=$SRC bin/TestCrossCompat
+bin/TestCRC
+bin/TestHuffman
+bin/TestBzOpen
+bin/TestRoundTrip
+bin/TestReferenceVectors
+bin/TestBitExactness
+bin/TestCrossCompat
+python3 src/tests/test_cli.py
 ```
 
 | Test | What it checks |
 |------|----------------|
 | `TestCRC` | All 256 entries of `BZ2_crc32Table` match the C reference; `BZ_UPDATE_CRC` spot-checks pass |
 | `TestHuffman` | Code-length assignment, code assignment, and decode-table construction for degenerate, small, and large symbol sets |
+| `TestBzOpen` | Block size for `w0`, creation permissions, close-on-exec and handling of caller-supplied descriptors |
 | `TestRoundTrip` | Compress then decompress recovers the original for random, uniform, pattern, and edge-case buffers across all block sizes (bs=1..9) |
 | `TestReferenceVectors` | The three bzip2 sample files (`sample1.bz2`, `sample2.bz2`, `sample3.bz2`) decompress to their exact reference output |
 | `TestBitExactness` | Pascal-compressed output is byte-identical to C libbz2 output for all block sizes, work factors, and corpus types |
 | `TestCrossCompat` | Pascal compress → C decompress, and C compress → Pascal decompress, both yield the original data |
+| `test_cli.py` | Read, write and close failures, forced decompression from pipes, verbose progress and CRCs, and the `bunzip2` and `bzcat` aliases |
 
 ## Running the Benchmark
 
 ```bash
-LD_LIBRARY_PATH=$PWD/src bin/Benchmark
+bin/Benchmark
 ```
 
 Measures MB/s throughput for both compression and decompression across three corpora:

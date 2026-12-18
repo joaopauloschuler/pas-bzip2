@@ -1,84 +1,58 @@
 #!/usr/bin/env bash
-# build.sh — build libbz2.so from ../bzip2/ and compile all Pascal test binaries.
-# Run from any directory; paths are derived from the script location.
-set -e
+# Usage: build.sh [--cli-only] [FPC flags...]
+set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC_DIR="$SCRIPT_DIR/.."          # pas-bzip2/src/
-ROOT_DIR="$SRC_DIR/.."            # pas-bzip2/
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+SRC_DIR="$ROOT_DIR/src"
 BIN_DIR="$ROOT_DIR/bin"
-BZIP2_C_DIR="$ROOT_DIR/../bzip2"
+C_DIR="$ROOT_DIR/../bzip2"
 
 mkdir -p "$BIN_DIR"
+BUILD_DIR="$(mktemp -d "$BIN_DIR/.build.XXXXXXXX")"
+trap 'rm -rf -- "$BUILD_DIR"' EXIT
+cd "$BUILD_DIR"
 
-# ---- Step 1: Build libbz2.so if not present ----
-SOFILE="$SRC_DIR/libbz2.so"
-if [ ! -f "$SOFILE" ]; then
-  echo "Building libbz2.so from $BZIP2_C_DIR ..."
-
-  C_SOURCES=(
-    blocksort.c
-    bzlib.c
-    compress.c
-    crctable.c
-    decompress.c
-    huffman.c
-    randtable.c
-  )
-
-  OBJS=()
-  for src in "${C_SOURCES[@]}"; do
-    name="$(basename "$src" .c)"
-    out="/tmp/bz2_${name}.o"
-    echo -n "  Compiling $src ... "
-    gcc -O2 -fPIC -c "$BZIP2_C_DIR/$src" -o "$out"
-    echo "OK"
-    OBJS+=("$out")
-  done
-
-  echo "  Linking ${#OBJS[@]} objects -> $SOFILE"
-  gcc -shared -O2 -o "$SOFILE" "${OBJS[@]}"
-  echo "  libbz2.so built OK"
+# Give FPC a fresh unit and object search path, even if an earlier build
+# left compiled files next to the sources.
+ln -s "$SRC_DIR"/*.pas "$SRC_DIR/pasbzip2.inc" .
+programs=(bzip2)
+if [[ ${1:-} == --cli-only ]]; then
+  shift
 else
-  echo "libbz2.so already present, skipping C build."
+  # The sibling checkout generates bz_version.h at configure time. Generate
+  # it here from the same project version, ignoring stale in-tree headers.
+  version="$(awk '$1 == "VERSION" {print $2; exit}' "$C_DIR/CMakeLists.txt")"
+  if [[ $version != 1.1.0 ]]; then
+    echo "Expected bzip2 1.1.0 in $C_DIR, found $version" >&2
+    exit 1
+  fi
+  echo "Building C reference $version from $C_DIR"
+  cp "$C_DIR"/{blocksort,bzlib,compress,crctable,decompress,huffman,randtable}.c .
+  cp "$C_DIR"/{bzlib,bzlib_private}.h .
+  sed "s/@BZ_VERSION@/$version/" "$C_DIR/bz_version.h.in" > bz_version.h
+  gcc -O2 -c *.c
+  ar rcs libpasbzip2_ref.a *.o
+
+  programs+=(TestCRC TestHuffman TestBzOpen TestRoundTrip TestReferenceVectors
+             TestBitExactness TestCrossCompat Benchmark)
+  ln -s "$SRC_DIR"/tests/*.pas .
 fi
 
-FPC_FLAGS="-O3 -Fu$SRC_DIR -Fi$SRC_DIR -FE$BIN_DIR -Fl$SRC_DIR $@"
-
-compile_test() {
-  local name="$1"
-  local src="$SCRIPT_DIR/$name.pas"
-  if [ ! -f "$src" ]; then
-    echo "  SKIP $name.pas (not yet implemented)"
-    return
+for flag in "$@"; do
+  if [[ ${flag,,} == -davx2 ]]; then
+    echo "Assembling x86-64 routines for AVX2"
+    for name in pasbzip2generatemtf pasbzip2maingtu; do
+      as -o "$name.o" "$SRC_DIR/$name.s"
+    done
+    break
   fi
-  echo
-  echo "Compiling $name.pas ..."
-  fpc $FPC_FLAGS "$src"
-  echo "$name compiled -> $BIN_DIR/$name"
-}
+done
 
-compile_test TestCRC
-compile_test TestHuffman
-compile_test TestRoundTrip
-compile_test TestReferenceVectors
-compile_test TestBitExactness
-compile_test TestCrossCompat
-compile_test Benchmark
+for name in "${programs[@]}"; do
+  fpc -O3 "$@" -Fl. "$name.pas"
+done
 
-# ---- Clean compiled Pascal artifacts ----
-find "$SRC_DIR"    -maxdepth 2 \( -name '*.ppu' -o -name '*.o' -o -name '*.compiled' \) -delete
-find "$BIN_DIR"    -maxdepth 1 \( -name '*.ppu' -o -name '*.o' -o -name '*.compiled' \) -delete
-find "$SCRIPT_DIR" -maxdepth 1 \( -name '*.ppu' -o -name '*.o' -o -name '*.compiled' \) -delete
-
-echo
-echo "Build complete."
-echo
-echo "Run tests with:"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/TestCRC"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/TestHuffman"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/TestRoundTrip"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/TestReferenceVectors"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/TestBitExactness"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/TestCrossCompat"
-echo "  LD_LIBRARY_PATH=$SRC_DIR $BIN_DIR/Benchmark"
+mv "${programs[@]}" "$BIN_DIR/"
+ln -sfn bzip2 "$BIN_DIR/bunzip2"
+ln -sfn bzip2 "$BIN_DIR/bzcat"
+echo "Build complete in $BIN_DIR"

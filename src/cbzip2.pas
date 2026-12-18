@@ -2,7 +2,7 @@
 unit cbzip2;
 
 {
-  External cdecl declarations of the C reference bzip2 library (libbz2.so).
+  External cdecl declarations of the C reference built by tests/build.sh.
   All Pascal-side names carry the cbz_ prefix to avoid collision with the
   Pascal port symbols defined in pasbzip2.pas.
 
@@ -14,7 +14,7 @@ interface
 uses pasbzip2types;
 
 const
-  LIBBZ2 = 'bz2';
+  LIBBZ2 = 'pasbzip2_ref';
 
 // ---------------------------------------------------------------------------
 // Huffman primitives (huffman.c) — used by TestHuffman
@@ -146,5 +146,7 @@ procedure cbz_blockSort(s: PEState);
     cdecl; external LIBBZ2 name 'BZ2_blockSort';
 
 implementation
+
+{$linklib c}
 
 end.

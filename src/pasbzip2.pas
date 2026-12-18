@@ -75,6 +75,7 @@ type
     // EOF / error flags replacing C's ferror() / myfeof()
     atEof         : Bool;
     hasIOErr      : Bool;
+    borrowedStdio : Bool;  // bzopen with an empty path borrows stdin or stdout
   end;
 
 function  BZ2_bzWriteOpen(bzerror: PInt32; f: THandle;
@@ -109,6 +110,7 @@ implementation
 
 uses
   BaseUnix,
+  Linux,
   Unix,
   pasbzip2tables,      // BZ_INITIALISE_CRC
   pasbzip2compress,    // BZ2_bsInitWrite, bsFinishWrite, BZ2_compressBlock
@@ -685,6 +687,10 @@ begin
       if (s^.nblock_used = s^.save_nblock + 1) and (s^.state_out_len = 0) then
       begin
         BZ_FINALISE_CRC(s^.calculatedBlockCRC);
+        if s^.verbosity >= 3 then
+          Write(ErrOutput, ' {0x', LowerCase(HexStr(s^.storedBlockCRC, 8)),
+                ', 0x', LowerCase(HexStr(s^.calculatedBlockCRC, 8)), '}');
+        if s^.verbosity >= 2 then Write(ErrOutput, ']');
         if s^.calculatedBlockCRC <> s^.storedBlockCRC then
         begin
           Result := BZ_DATA_ERROR; Exit;
@@ -705,6 +711,10 @@ begin
       r := BZ2_decompress(s);
       if r = BZ_STREAM_END then
       begin
+        if s^.verbosity >= 3 then
+          Write(ErrOutput, #10, '    combined CRCs: stored = 0x',
+                LowerCase(HexStr(s^.storedCombinedCRC, 8)), ', computed = 0x',
+                LowerCase(HexStr(s^.calculatedCombinedCRC, 8)));
         if s^.calculatedCombinedCRC <> s^.storedCombinedCRC then
         begin
           Result := BZ_DATA_ERROR; Exit;
@@ -862,6 +872,7 @@ begin
   bzf^.writing       := BZ_TRUE;
   bzf^.atEof         := BZ_FALSE;
   bzf^.hasIOErr      := BZ_FALSE;
+  bzf^.borrowedStdio := BZ_FALSE;
   bzf^.strm.bzalloc  := nil;
   bzf^.strm.bzfree   := nil;
   bzf^.strm.opaque   := nil;
@@ -1035,6 +1046,7 @@ begin
   bzf^.writing       := BZ_FALSE;
   bzf^.atEof         := BZ_FALSE;
   bzf^.hasIOErr      := BZ_FALSE;
+  bzf^.borrowedStdio := BZ_FALSE;
   bzf^.strm.bzalloc  := nil;
   bzf^.strm.bzfree   := nil;
   bzf^.strm.opaque   := nil;
@@ -1202,6 +1214,7 @@ var
   p             : PChar;
   unused        : array[0..BZ_MAX_UNUSED - 1] of Char;
   flags         : Int32;
+  borrowedStdio : Bool;
 begin
   blockSize100k := 9;
   writing       := 0;
@@ -1220,18 +1233,18 @@ begin
       'r': writing := 0;
       'w': writing := 1;
       's': smallMode := 1;
-      else
-        if (p^ >= '1') and (p^ <= '9') then
-          blockSize100k := Ord(p^) - BZ_HDR_0;
+      '0'..'9': blockSize100k := Ord(p^) - BZ_HDR_0;
     end;
     Inc(p);
   end;
 
+  borrowedStdio := BZ_FALSE;
   if open_mode = 0 then
   begin
     // bzopen: open by path (or use stdin/stdout for empty path)
     if (path = nil) or (path^ = #0) then
     begin
+      borrowedStdio := BZ_TRUE;
       if writing <> 0 then fp := StdOutputHandle
       else fp := StdInputHandle;
     end
@@ -1241,12 +1254,22 @@ begin
         flags := O_WRONLY or O_CREAT or O_TRUNC
       else
         flags := O_RDONLY;
-      fp := fpOpen(path, flags, &644);
+      // fopen("rbe"/"wbe") requests close-on-exec and lets umask limit creation.
+      fp := fpOpen(path, flags or O_CLOEXEC, &666);
     end;
   end
   else
   begin
-    // bzdopen: fd already provided
+    // Like fdopen, check access without changing the caller's descriptor flags.
+    flags := fpFcntl(fd, F_GetFl);
+    if flags < 0 then Exit(nil);
+    flags := flags and (O_WRONLY or O_RDWR);
+    if ((writing <> 0) and (flags = O_RDONLY)) or
+       ((writing = 0) and (flags = O_WRONLY)) then
+    begin
+      fpSetErrno(ESysEINVAL);
+      Exit(nil);
+    end;
     fp := THandle(fd);
   end;
 
@@ -1265,11 +1288,10 @@ begin
 
   if bzfp = nil then
   begin
-    // close the fd only if we opened it ourselves
-    if (open_mode = 0) and (fp <> StdInputHandle) and (fp <> StdOutputHandle) then
-      fpClose(fp);
+    if borrowedStdio = BZ_FALSE then fpClose(fp);
     Result := nil; Exit;
   end;
+  PbzFile(bzfp)^.borrowedStdio := borrowedStdio;
   Result := bzfp;
 end;
 
@@ -1332,9 +1354,11 @@ procedure BZ2_bzclose(b: BZFILE);
 var
   bzerr : Int32;
   fp    : THandle;
+  borrowedStdio: Bool;
 begin
   if b = nil then Exit;
   fp := PbzFile(b)^.handle;
+  borrowedStdio := PbzFile(b)^.borrowedStdio;
   if PbzFile(b)^.writing = BZ_TRUE then
   begin
     BZ2_bzWriteClose(@bzerr, b, 0, nil, nil);
@@ -1343,8 +1367,7 @@ begin
   end
   else
     BZ2_bzReadClose(@bzerr, b);
-  if (fp <> StdInputHandle) and (fp <> StdOutputHandle) then
-    fpClose(fp);
+  if borrowedStdio = BZ_FALSE then fpClose(fp);
 end;
 
 // ---------------------------------------------------------------------------

@@ -138,90 +138,37 @@ begin
 end;
 
 // ---------------------------------------------------------------------------
-// generateMTFValues  (compress.c lines ~119-231)
+// generateMTFNonMatch  — helper for generateMTFValues non-match branch
+//
+// Called when yy[0] != ll_i. Handles: flush of pending run-length codes
+// (zPend), MTF array rotation, and emission of the MTF position symbol.
+//
+// Extracted into a separate (non-inline) procedure to reduce register
+// pressure in the outer generateMTFValues loop.  With this code extracted,
+// FPC's register allocator can assign ptr/block/mtfv to dedicated callee-
+// saved registers (r12/r13/r14) in the outer loop instead of spilling them
+// to the stack on every iteration.
+//
+// Parameters are chosen to fit in the 6 SysV integer argument registers
+// (rdi, rsi, rdx, rcx, r8, r9) — same technique as mainGtU (Phase 11.6).
 // ---------------------------------------------------------------------------
-procedure generateMTFValues(s: PEState);
+procedure generateMTFNonMatch(yy: PUChar; ll_i: UChar;
+                              mtfv: PUInt16; mtfFreq: PInt32;
+                              var wr: Int32; var zPend: Int32);
 var
-  yy          : array[0..255] of UChar;
-  i, j        : Int32;
-  zPend       : Int32;
-  wr          : Int32;
-  EOB         : Int32;
-  ptr         : PUInt32;
-  block       : PUChar;
-  mtfv        : PUInt16;
-  ll_i        : UChar;
   rtmp, rtmp2 : UChar;
   ryy_j       : PUChar;
-  rll_i       : UChar;
+  j           : Int32;
 begin
-  ptr   := s^.ptr;
-  block := s^.block;
-  mtfv  := s^.mtfv;
-
-  makeMaps_e(s);
-  EOB := s^.nInUse + 1;
-
-  for i := 0 to EOB do s^.mtfFreq[i] := 0;
-
-  wr    := 0;
-  zPend := 0;
-  for i := 0 to s^.nInUse - 1 do yy[i] := UChar(i);
-
-  for i := 0 to s^.nblock - 1 do begin
-    AssertD(Bool(Ord(wr <= i)), 'generateMTFValues(1)');
-    j := Int32(ptr[i]) - 1;
-    if j < 0 then j += s^.nblock;
-    ll_i := s^.unseqToSeq[block[j]];
-    AssertD(Bool(Ord(ll_i < s^.nInUse)), 'generateMTFValues(2a)');
-
-    if yy[0] = ll_i then begin
-      Inc(zPend);
-    end else begin
-
-      if zPend > 0 then begin
-        Dec(zPend);
-        while True do begin
-          if (zPend and 1) <> 0 then begin
-            mtfv[wr] := BZ_RUNB; Inc(wr);
-            Inc(s^.mtfFreq[BZ_RUNB]);
-          end else begin
-            mtfv[wr] := BZ_RUNA; Inc(wr);
-            Inc(s^.mtfFreq[BZ_RUNA]);
-          end;
-          if zPend < 2 then Break;
-          zPend := (zPend - 2) div 2;
-        end;
-        zPend := 0;
-      end;
-
-      rtmp  := yy[1];
-      yy[1] := yy[0];
-      ryy_j := @yy[1];
-      rll_i := ll_i;
-      while rll_i <> rtmp do begin
-        Inc(ryy_j);
-        rtmp2  := rtmp;
-        rtmp   := ryy_j^;
-        ryy_j^ := rtmp2;
-      end;
-      yy[0] := rtmp;
-      j := ryy_j - @yy[0];
-      mtfv[wr] := UInt16(j + 1); Inc(wr);
-      Inc(s^.mtfFreq[j + 1]);
-
-    end;
-  end;
-
   if zPend > 0 then begin
     Dec(zPend);
     while True do begin
       if (zPend and 1) <> 0 then begin
         mtfv[wr] := BZ_RUNB; Inc(wr);
-        Inc(s^.mtfFreq[BZ_RUNB]);
+        Inc(mtfFreq[BZ_RUNB]);
       end else begin
         mtfv[wr] := BZ_RUNA; Inc(wr);
-        Inc(s^.mtfFreq[BZ_RUNA]);
+        Inc(mtfFreq[BZ_RUNA]);
       end;
       if zPend < 2 then Break;
       zPend := (zPend - 2) div 2;
@@ -229,10 +176,316 @@ begin
     zPend := 0;
   end;
 
+  rtmp  := yy[1];
+  yy[1] := yy[0];
+  ryy_j := yy + 1;
+  while ll_i <> rtmp do begin
+    Inc(ryy_j);
+    rtmp2  := rtmp;
+    rtmp   := ryy_j^;
+    ryy_j^ := rtmp2;
+  end;
+  yy[0] := rtmp;
+  j := ryy_j - yy;
+  mtfv[wr] := UInt16(j + 1); Inc(wr);
+  Inc(mtfFreq[j + 1]);
+end;
+
+// ---------------------------------------------------------------------------
+// generateMTFValues  (compress.c lines ~119-231)
+//
+// Phase 11.7 optimisation: when compiled with -dAVX2, the implementation is
+// provided by hand-written x86-64 assembly in pasbzip2generatemtf.s.
+// That version keeps ptr/block/mtfv/unseqToSeq in dedicated callee-saved
+// registers (rbx, r12, r13, r14, r15) throughout the hot loop, eliminating
+// 4+ stack spill/reload per iteration caused by FPC's register allocator.
+// Without AVX2 (generic build), the Pascal version below is used instead.
+// ---------------------------------------------------------------------------
+{$IFDEF AVX2}
+
+// pasbzip2generatemtf.s addresses these fields by byte offset.
+const
+  MTFLayoutOK =
+    (PtrUInt(@PEState(nil)^.ptr)        =  56) and
+    (PtrUInt(@PEState(nil)^.block)      =  64) and
+    (PtrUInt(@PEState(nil)^.mtfv)       =  72) and
+    (PtrUInt(@PEState(nil)^.nblock)     = 108) and
+    (PtrUInt(@PEState(nil)^.nInUse)     = 124) and
+    (PtrUInt(@PEState(nil)^.inUse)      = 128) and
+    (PtrUInt(@PEState(nil)^.unseqToSeq) = 384) and
+    (PtrUInt(@PEState(nil)^.nMTF)       = 668) and
+    (PtrUInt(@PEState(nil)^.mtfFreq)    = 672);
+{$IF NOT MTFLayoutOK}
+  {$FATAL TEState offsets do not match pasbzip2generatemtf.s}
+{$ENDIF}
+
+// Link the pre-assembled object; the symbol matches FPC's name mangling.
+{$L pasbzip2generatemtf.o}
+procedure generateMTFValues(s: PEState);
+  external name 'PASBZIP2COMPRESS_$$_GENERATEMTFVALUES$PESTATE';
+
+{$ELSE}
+
+// Pascal fallback for non-AVX2 builds.
+// Uses the same generateMTFNonMatch helper to keep the outer loop compact.
+procedure generateMTFValues(s: PEState);
+var
+  yy         : array[0..255] of UChar;
+  i          : Int32;
+  zPend      : Int32;
+  wr         : Int32;
+  EOB        : Int32;
+  nblock     : Int32;
+  ptr        : PUInt32;
+  block      : PUChar;
+  mtfv       : PUInt16;
+  mtfFreq    : PInt32;
+  unseqToSeq : PUChar;
+  ll_i       : UChar;
+  j          : Int32;
+begin
+  FillChar(yy, SizeOf(yy), 0);
+  ptr        := s^.ptr;
+  block      := s^.block;
+  mtfv       := s^.mtfv;
+  unseqToSeq := @s^.unseqToSeq[0];
+  mtfFreq    := @s^.mtfFreq[0];
+  nblock     := s^.nblock;
+
+  makeMaps_e(s);
+  EOB := s^.nInUse + 1;
+
+  for i := 0 to EOB do mtfFreq[i] := 0;
+
+  wr    := 0;
+  zPend := 0;
+  for i := 0 to s^.nInUse - 1 do yy[i] := UChar(i);
+
+  for i := 0 to nblock - 1 do begin
+    AssertD(Bool(Ord(wr <= i)), 'generateMTFValues(1)');
+    j := Int32(ptr[i]) - 1;
+    if j < 0 then j += nblock;
+    ll_i := unseqToSeq[block[j]];
+    AssertD(Bool(Ord(ll_i < s^.nInUse)), 'generateMTFValues(2a)');
+
+    if yy[0] = ll_i then
+      Inc(zPend)
+    else
+      generateMTFNonMatch(@yy[0], ll_i, mtfv, mtfFreq, wr, zPend);
+  end;
+
+  if zPend > 0 then begin
+    Dec(zPend);
+    while True do begin
+      if (zPend and 1) <> 0 then begin
+        mtfv[wr] := BZ_RUNB; Inc(wr);
+        Inc(mtfFreq[BZ_RUNB]);
+      end else begin
+        mtfv[wr] := BZ_RUNA; Inc(wr);
+        Inc(mtfFreq[BZ_RUNA]);
+      end;
+      if zPend < 2 then Break;
+      zPend := (zPend - 2) div 2;
+    end;
+  end;
+
   mtfv[wr] := UInt16(EOB); Inc(wr);
-  Inc(s^.mtfFreq[EOB]);
+  Inc(mtfFreq[EOB]);
 
   s^.nMTF := wr;
+end;
+
+{$ENDIF AVX2}
+
+// ---------------------------------------------------------------------------
+// computeGroupCosts6  — fast-track cost accumulation for sendMTFValues
+//
+// Accumulates packed costs for 50 MTF symbols when nGroups=6.
+// Extracted from sendMTFValues as a separate (non-inline) function so FPC
+// gives it its own register frame: mtfv_gs in rdi, len_pack in rsi,
+// cost01/cost23/cost45 in three callee-saved registers (rbx, r12, r13).
+// Eliminates ~300 stack spills/reloads per group that occur in the
+// monolithic sendMTFValues frame.
+// ---------------------------------------------------------------------------
+procedure computeGroupCosts6(mtfv_gs: PUInt16; len_pack: PUInt32;
+                              var cost01, cost23, cost45: UInt32);
+{ NOT inline — own register frame essential for performance }
+var
+  c01, c23, c45: UInt32;
+  icv: UInt32;
+  base: PUInt32;
+begin
+  c01 := 0; c23 := 0; c45 := 0;
+  { len_pack layout: len_pack[icv][0..2] at byte offset icv*16 }
+  { Each len_pack[icv] entry is 3 UInt32 (indices 0,1,2) }
+  icv := mtfv_gs[ 0]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 1]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 2]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 3]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 4]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 5]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 6]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 7]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 8]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[ 9]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[10]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[11]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[12]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[13]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[14]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[15]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[16]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[17]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[18]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[19]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[20]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[21]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[22]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[23]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[24]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[25]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[26]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[27]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[28]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[29]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[30]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[31]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[32]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[33]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[34]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[35]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[36]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[37]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[38]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[39]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[40]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[41]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[42]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[43]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[44]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[45]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[46]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[47]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[48]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  icv := mtfv_gs[49]; base := len_pack + icv * 4; c01 += base[0]; c23 += base[1]; c45 += base[2];
+  cost01 := c01;
+  cost23 := c23;
+  cost45 := c45;
+end;
+
+// ---------------------------------------------------------------------------
+// accumGroupFreqs6  — fast-track frequency accumulation for sendMTFValues
+//
+// Increments rfreq[0..alphaSize-1] for 50 MTF symbols when nGroups=6.
+// Extracted so FPC gives it its own register frame: mtfv_gs in rdi,
+// rfreq_bt in rsi — the two hot pointers stay in dedicated registers
+// throughout all 50 increments, eliminating ~200 stack reloads per group.
+// ---------------------------------------------------------------------------
+procedure accumGroupFreqs6(mtfv_gs: PUInt16; rfreq_bt: PInt32);
+{ NOT inline — own register frame essential for performance }
+begin
+  Inc(rfreq_bt[mtfv_gs[ 0]]);
+  Inc(rfreq_bt[mtfv_gs[ 1]]);
+  Inc(rfreq_bt[mtfv_gs[ 2]]);
+  Inc(rfreq_bt[mtfv_gs[ 3]]);
+  Inc(rfreq_bt[mtfv_gs[ 4]]);
+  Inc(rfreq_bt[mtfv_gs[ 5]]);
+  Inc(rfreq_bt[mtfv_gs[ 6]]);
+  Inc(rfreq_bt[mtfv_gs[ 7]]);
+  Inc(rfreq_bt[mtfv_gs[ 8]]);
+  Inc(rfreq_bt[mtfv_gs[ 9]]);
+  Inc(rfreq_bt[mtfv_gs[10]]);
+  Inc(rfreq_bt[mtfv_gs[11]]);
+  Inc(rfreq_bt[mtfv_gs[12]]);
+  Inc(rfreq_bt[mtfv_gs[13]]);
+  Inc(rfreq_bt[mtfv_gs[14]]);
+  Inc(rfreq_bt[mtfv_gs[15]]);
+  Inc(rfreq_bt[mtfv_gs[16]]);
+  Inc(rfreq_bt[mtfv_gs[17]]);
+  Inc(rfreq_bt[mtfv_gs[18]]);
+  Inc(rfreq_bt[mtfv_gs[19]]);
+  Inc(rfreq_bt[mtfv_gs[20]]);
+  Inc(rfreq_bt[mtfv_gs[21]]);
+  Inc(rfreq_bt[mtfv_gs[22]]);
+  Inc(rfreq_bt[mtfv_gs[23]]);
+  Inc(rfreq_bt[mtfv_gs[24]]);
+  Inc(rfreq_bt[mtfv_gs[25]]);
+  Inc(rfreq_bt[mtfv_gs[26]]);
+  Inc(rfreq_bt[mtfv_gs[27]]);
+  Inc(rfreq_bt[mtfv_gs[28]]);
+  Inc(rfreq_bt[mtfv_gs[29]]);
+  Inc(rfreq_bt[mtfv_gs[30]]);
+  Inc(rfreq_bt[mtfv_gs[31]]);
+  Inc(rfreq_bt[mtfv_gs[32]]);
+  Inc(rfreq_bt[mtfv_gs[33]]);
+  Inc(rfreq_bt[mtfv_gs[34]]);
+  Inc(rfreq_bt[mtfv_gs[35]]);
+  Inc(rfreq_bt[mtfv_gs[36]]);
+  Inc(rfreq_bt[mtfv_gs[37]]);
+  Inc(rfreq_bt[mtfv_gs[38]]);
+  Inc(rfreq_bt[mtfv_gs[39]]);
+  Inc(rfreq_bt[mtfv_gs[40]]);
+  Inc(rfreq_bt[mtfv_gs[41]]);
+  Inc(rfreq_bt[mtfv_gs[42]]);
+  Inc(rfreq_bt[mtfv_gs[43]]);
+  Inc(rfreq_bt[mtfv_gs[44]]);
+  Inc(rfreq_bt[mtfv_gs[45]]);
+  Inc(rfreq_bt[mtfv_gs[46]]);
+  Inc(rfreq_bt[mtfv_gs[47]]);
+  Inc(rfreq_bt[mtfv_gs[48]]);
+  Inc(rfreq_bt[mtfv_gs[49]]);
+end;
+
+// ---------------------------------------------------------------------------
+// emitMTFGroupFast  — helper for the sendMTFValues hot path
+//
+// Emits exactly 50 Huffman-coded MTF symbols from mtfv[0..49].
+// Extracted into a separate (non-inline) procedure so that FPC keeps the
+// EState pointer in a callee register rather than spilling it to the stack
+// inside the large sendMTFValues frame.
+//
+// Phase 11.5 optimisation: cache s^.bsBuff, s^.bsLive, s^.zbits, s^.numZ
+// into locals for the entire 50-symbol emit.  bsW is expanded inline using
+// the cached locals, eliminating ~200 s^ field reloads per group call.
+// Locals are written back to s^ once at exit.
+// ---------------------------------------------------------------------------
+procedure emitMTFGroupFast(s: PEState; mtfv: PUInt16;
+                           lenPtr: PUChar; codePtr: PInt32);
+var
+  j      : Int32;
+  sym    : UInt16;
+  n      : Int32;
+  v      : UInt32;
+  bsBuff : UInt32;
+  bsLive : Int32;
+  zbits  : PUChar;
+  numZ   : Int32;
+begin
+  { Load hot fields once — FPC keeps these locals in registers }
+  bsBuff := s^.bsBuff;
+  bsLive := s^.bsLive;
+  zbits  := s^.zbits;
+  numZ   := s^.numZ;
+
+  for j := 0 to 49 do begin
+    sym := mtfv[j];
+    n   := lenPtr[sym];
+    v   := UInt32(codePtr[sym]);
+    { bsW expanded inline with cached locals }
+    while bsLive >= 8 do begin
+      zbits[numZ] := UChar(bsBuff shr 24);
+      Inc(numZ);
+      bsBuff := bsBuff shl 8;
+      Dec(bsLive, 8);
+    end;
+    bsBuff := bsBuff or (v shl (32 - bsLive - n));
+    Inc(bsLive, n);
+  end;
+
+  { Write-back — zbits base pointer is stable, no write-back needed for it }
+  s^.bsBuff := bsBuff;
+  s^.bsLive := bsLive;
+  s^.numZ   := numZ;
 end;
 
 // ---------------------------------------------------------------------------
@@ -252,10 +505,6 @@ var
   // fast-path cost accumulators
   cost01, cost23, cost45 : UInt32;
   icv   : UInt16;
-  // final-pass fast track
-  mtfv_i              : UInt16;
-  s_len_sel_selCtr    : PUChar;
-  s_code_sel_selCtr   : PInt32;
   // selector MTF
   pos   : array[0..BZ_N_GROUPS - 1] of UChar;
   ll_i, tmp2, tmp : UChar;
@@ -265,6 +514,9 @@ var
   nPart, remF, tFreq, aFreq : Int32;
 begin
   mtfv := s^.mtfv;
+  FillChar(cost, SizeOf(cost), 0);
+  FillChar(fave, SizeOf(fave), 0);
+  FillChar(pos,  SizeOf(pos),  0);
 
   if s^.verbosity >= 3 then
     WriteLn(StdErr, Format('      %d in block, %d after MTF & 1-2 coding, %d+2 syms in use',
@@ -347,59 +599,10 @@ begin
 
       if (nGroups = 6) and (50 = ge - gs + 1) then begin
         // fast track: nGroups=6, group size=50
-        cost01 := 0; cost23 := 0; cost45 := 0;
-
-        icv := mtfv[gs+ 0]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 1]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 2]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 3]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 4]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 5]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 6]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 7]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 8]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+ 9]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+10]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+11]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+12]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+13]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+14]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+15]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+16]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+17]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+18]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+19]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+20]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+21]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+22]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+23]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+24]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+25]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+26]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+27]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+28]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+29]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+30]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+31]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+32]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+33]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+34]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+35]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+36]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+37]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+38]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+39]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+40]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+41]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+42]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+43]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+44]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+45]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+46]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+47]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+48]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-        icv := mtfv[gs+49]; cost01 += s^.len_pack[icv][0]; cost23 += s^.len_pack[icv][1]; cost45 += s^.len_pack[icv][2];
-
+        // Delegate to computeGroupCosts6 which gets its own register frame
+        // (mtfv+gs in rdi, len_pack in rsi) — eliminates ~300 stack spills.
+        computeGroupCosts6(mtfv + gs, @s^.len_pack[0][0],
+                           cost01, cost23, cost45);
         cost[0] := UInt16(cost01 and $FFFF); cost[1] := UInt16(cost01 shr 16);
         cost[2] := UInt16(cost23 and $FFFF); cost[3] := UInt16(cost23 shr 16);
         cost[4] := UInt16(cost45 and $FFFF); cost[5] := UInt16(cost45 shr 16);
@@ -424,57 +627,9 @@ begin
 
       // Accumulate symbol frequencies for the selected table
       if (nGroups = 6) and (50 = ge - gs + 1) then begin
-        // fast track
-        Inc(s^.rfreq[bt][mtfv[gs+ 0]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 1]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 2]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 3]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 4]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 5]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 6]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 7]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 8]]);
-        Inc(s^.rfreq[bt][mtfv[gs+ 9]]);
-        Inc(s^.rfreq[bt][mtfv[gs+10]]);
-        Inc(s^.rfreq[bt][mtfv[gs+11]]);
-        Inc(s^.rfreq[bt][mtfv[gs+12]]);
-        Inc(s^.rfreq[bt][mtfv[gs+13]]);
-        Inc(s^.rfreq[bt][mtfv[gs+14]]);
-        Inc(s^.rfreq[bt][mtfv[gs+15]]);
-        Inc(s^.rfreq[bt][mtfv[gs+16]]);
-        Inc(s^.rfreq[bt][mtfv[gs+17]]);
-        Inc(s^.rfreq[bt][mtfv[gs+18]]);
-        Inc(s^.rfreq[bt][mtfv[gs+19]]);
-        Inc(s^.rfreq[bt][mtfv[gs+20]]);
-        Inc(s^.rfreq[bt][mtfv[gs+21]]);
-        Inc(s^.rfreq[bt][mtfv[gs+22]]);
-        Inc(s^.rfreq[bt][mtfv[gs+23]]);
-        Inc(s^.rfreq[bt][mtfv[gs+24]]);
-        Inc(s^.rfreq[bt][mtfv[gs+25]]);
-        Inc(s^.rfreq[bt][mtfv[gs+26]]);
-        Inc(s^.rfreq[bt][mtfv[gs+27]]);
-        Inc(s^.rfreq[bt][mtfv[gs+28]]);
-        Inc(s^.rfreq[bt][mtfv[gs+29]]);
-        Inc(s^.rfreq[bt][mtfv[gs+30]]);
-        Inc(s^.rfreq[bt][mtfv[gs+31]]);
-        Inc(s^.rfreq[bt][mtfv[gs+32]]);
-        Inc(s^.rfreq[bt][mtfv[gs+33]]);
-        Inc(s^.rfreq[bt][mtfv[gs+34]]);
-        Inc(s^.rfreq[bt][mtfv[gs+35]]);
-        Inc(s^.rfreq[bt][mtfv[gs+36]]);
-        Inc(s^.rfreq[bt][mtfv[gs+37]]);
-        Inc(s^.rfreq[bt][mtfv[gs+38]]);
-        Inc(s^.rfreq[bt][mtfv[gs+39]]);
-        Inc(s^.rfreq[bt][mtfv[gs+40]]);
-        Inc(s^.rfreq[bt][mtfv[gs+41]]);
-        Inc(s^.rfreq[bt][mtfv[gs+42]]);
-        Inc(s^.rfreq[bt][mtfv[gs+43]]);
-        Inc(s^.rfreq[bt][mtfv[gs+44]]);
-        Inc(s^.rfreq[bt][mtfv[gs+45]]);
-        Inc(s^.rfreq[bt][mtfv[gs+46]]);
-        Inc(s^.rfreq[bt][mtfv[gs+47]]);
-        Inc(s^.rfreq[bt][mtfv[gs+48]]);
-        Inc(s^.rfreq[bt][mtfv[gs+49]]);
+        // fast track: delegate to accumGroupFreqs6 for its own register frame
+        // (mtfv+gs in rdi, rfreq[bt] in rsi) — eliminates ~200 stack reloads.
+        accumGroupFreqs6(mtfv + gs, @s^.rfreq[bt][0]);
       end else begin
         // slow version
         for i := gs to ge do
@@ -584,60 +739,10 @@ begin
     AssertH(Bool(Ord(s^.selector[selCtr] < nGroups)), 3006);
 
     if (nGroups = 6) and (50 = ge - gs + 1) then begin
-      // fast track
-      s_len_sel_selCtr  := @s^.len [s^.selector[selCtr]][0];
-      s_code_sel_selCtr := @s^.code[s^.selector[selCtr]][0];
-
-      mtfv_i := mtfv[gs+ 0]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 1]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 2]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 3]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 4]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 5]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 6]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 7]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 8]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+ 9]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+10]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+11]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+12]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+13]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+14]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+15]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+16]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+17]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+18]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+19]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+20]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+21]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+22]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+23]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+24]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+25]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+26]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+27]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+28]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+29]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+30]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+31]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+32]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+33]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+34]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+35]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+36]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+37]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+38]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+39]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+40]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+41]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+42]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+43]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+44]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+45]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+46]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+47]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+48]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
-      mtfv_i := mtfv[gs+49]; bsW(s, s_len_sel_selCtr[mtfv_i], UInt32(s_code_sel_selCtr[mtfv_i]));
+      // fast track: delegate to emitMTFGroupFast to reduce register pressure
+      emitMTFGroupFast(s, mtfv + gs,
+                       @s^.len [s^.selector[selCtr]][0],
+                       @s^.code[s^.selector[selCtr]][0]);
 
     end else begin
       // slow version

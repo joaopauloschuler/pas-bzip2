@@ -103,28 +103,53 @@ end;
 // unRLE_obuf_to_output_FAST  (bzlib.c)
 // Implements the slow-path structure for both randomised and non-randomised.
 // Returns True iff data corruption is detected.
+// Non-randomised branch uses BZ_GET_FAST_C pattern: all hot fields cached in
+// local variables so FPC can keep them in registers (mirrors C reference).
 // ---------------------------------------------------------------------------
 function unRLE_obuf_to_output_FAST(s: PDState): Bool;
+label
+  L_RETURN_NOTR, L_SAVE;
 var
-  k1: UChar;
+  { Phase 11.17: k1 declared as Int32 instead of UChar to avoid byte-boxing
+    overhead. FPC stored the UChar k1 to 16(%rsp) as a byte and zero-extended
+    on reload (movb; movzbl). With Int32, FPC can keep k1 in a 32-bit register
+    and avoid the stack round-trip. All k1 usages are compared against c_k0
+    (Int32) or stored back to c_k0 (Int32), so the widening is lossless. }
+  k1               : Int32;
+  strm             : Pbz_stream;
+  { cached locals for the non-randomised fast path (BZ_GET_FAST_C pattern) }
+  c_crc            : UInt32;
+  c_state_out_ch   : UChar;
+  c_state_out_len  : Int32;
+  c_nblock_used    : Int32;
+  c_k0             : Int32;
+  c_tt             : PUInt32;
+  c_tPos           : UInt32;
+  cs_next_out      : PChar;
+  cs_avail_out     : UInt32;
+  ro_blockSize100k : Int32;
+  avail_out_INIT   : UInt32;
+  s_save_nblockPP  : Int32;
+  total_out_lo32_old: UInt32;
 begin
+  strm := s^.strm;
   if s^.blockRandomised <> 0 then
   begin
-    { ---- randomised branch ---- }
+    { ---- randomised branch (uses s^ directly — rand state too complex to cache) ---- }
     while True do
     begin
       { drain current run }
       while True do
       begin
-        if s^.strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
+        if strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
         if s^.state_out_len = 0 then Break;
-        PUChar(s^.strm^.next_out)^ := s^.state_out_ch;
+        PUChar(strm^.next_out)^ := s^.state_out_ch;
         BZ_UPDATE_CRC(s^.calculatedBlockCRC, s^.state_out_ch);
         Dec(s^.state_out_len);
-        Inc(s^.strm^.next_out);
-        Dec(s^.strm^.avail_out);
-        Inc(s^.strm^.total_out_lo32);
-        if s^.strm^.total_out_lo32 = 0 then Inc(s^.strm^.total_out_hi32);
+        Inc(strm^.next_out);
+        Dec(strm^.avail_out);
+        Inc(strm^.total_out_lo32);
+        if strm^.total_out_lo32 = 0 then Inc(strm^.total_out_hi32);
       end;
 
       if s^.nblock_used = s^.save_nblock + 1 then begin Result := BZ_FALSE; Exit; end;
@@ -136,7 +161,7 @@ begin
       { BZ_GET_FAST(k1) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
       s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
+      k1 := Int32(s^.tPos and $FF);
       s^.tPos := s^.tPos shr 8;
       { BZ_RAND_UPD_MASK; k1 ^= BZ_RAND_MASK }
       if s^.rNToGo = 0 then
@@ -155,7 +180,7 @@ begin
       { BZ_GET_FAST(k1) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
       s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
+      k1 := Int32(s^.tPos and $FF);
       s^.tPos := s^.tPos shr 8;
       if s^.rNToGo = 0 then
       begin
@@ -173,7 +198,7 @@ begin
       { BZ_GET_FAST(k1) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
       s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
+      k1 := Int32(s^.tPos and $FF);
       s^.tPos := s^.tPos shr 8;
       if s^.rNToGo = 0 then
       begin
@@ -190,7 +215,7 @@ begin
       { BZ_GET_FAST(k1) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
       s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
+      k1 := Int32(s^.tPos and $FF);
       s^.tPos := s^.tPos shr 8;
       if s^.rNToGo = 0 then
       begin
@@ -201,7 +226,7 @@ begin
       Dec(s^.rNToGo);
       if s^.rNToGo = 1 then k1 := k1 xor 1;
       Inc(s^.nblock_used);
-      s^.state_out_len := Int32(k1) + 4;
+      s^.state_out_len := k1 + 4;
 
       { BZ_GET_FAST(s^.k0) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
@@ -221,73 +246,103 @@ begin
   end
   else
   begin
-    { ---- non-randomised branch (slow-path structure) ---- }
+    { ---- non-randomised branch: BZ_GET_FAST_C cached-locals fast path ----
+      Mirrors the C reference exactly: restore hot fields to locals at entry,
+      use them throughout the hot loop, save back at all exit points.
+      Batch-updates total_out_lo32 once per call (avail_out_INIT - cs_avail_out).  }
+    c_crc            := s^.calculatedBlockCRC;
+    c_state_out_ch   := s^.state_out_ch;
+    c_state_out_len  := s^.state_out_len;
+    c_nblock_used    := s^.nblock_used;
+    c_k0             := s^.k0;
+    c_tt             := s^.tt;
+    c_tPos           := s^.tPos;
+    cs_next_out      := strm^.next_out;
+    cs_avail_out     := strm^.avail_out;
+    ro_blockSize100k := s^.blockSize100k;
+    avail_out_INIT   := cs_avail_out;
+    s_save_nblockPP  := s^.save_nblock + 1;
+
     while True do
     begin
-      { drain current run }
-      while True do
+      { drain current run into output buffer }
+      while c_state_out_len > 0 do
       begin
-        if s^.strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
-        if s^.state_out_len = 0 then Break;
-        PUChar(s^.strm^.next_out)^ := s^.state_out_ch;
-        BZ_UPDATE_CRC(s^.calculatedBlockCRC, s^.state_out_ch);
-        Dec(s^.state_out_len);
-        Inc(s^.strm^.next_out);
-        Dec(s^.strm^.avail_out);
-        Inc(s^.strm^.total_out_lo32);
-        if s^.strm^.total_out_lo32 = 0 then Inc(s^.strm^.total_out_hi32);
+        if cs_avail_out = 0 then goto L_RETURN_NOTR;
+        PUChar(cs_next_out)^ := c_state_out_ch;
+        BZ_UPDATE_CRC(c_crc, c_state_out_ch);
+        Dec(c_state_out_len);
+        Inc(cs_next_out);
+        Dec(cs_avail_out);
       end;
 
-      if s^.nblock_used = s^.save_nblock + 1 then begin Result := BZ_FALSE; Exit; end;
-      if s^.nblock_used > s^.save_nblock + 1 then begin Result := BZ_TRUE; Exit; end;
+      if c_nblock_used > s_save_nblockPP then begin Result := BZ_TRUE; goto L_SAVE; end;
+      if c_nblock_used = s_save_nblockPP then begin c_state_out_len := 0; goto L_RETURN_NOTR; end;
 
-      s^.state_out_len := 1;
-      s^.state_out_ch  := s^.k0;
+      c_state_out_ch := c_k0;
+      { BZ_GET_FAST_C(k1) }
+      if c_tPos >= UInt32(100000) * UInt32(ro_blockSize100k) then begin Result := BZ_TRUE; goto L_SAVE; end;
+      c_tPos := c_tt[c_tPos];
+      k1 := Int32(c_tPos and $FF);
+      c_tPos := c_tPos shr 8;
+      Inc(c_nblock_used);
+      if k1 <> c_k0 then begin c_k0 := k1; c_state_out_len := 1; Continue; end;
+      if c_nblock_used = s_save_nblockPP then begin c_state_out_len := 1; Continue; end;
 
-      { BZ_GET_FAST(k1) }
-      if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
-      s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
-      s^.tPos := s^.tPos shr 8;
-      Inc(s^.nblock_used);
-      if s^.nblock_used = s^.save_nblock + 1 then Continue;
-      if k1 <> s^.k0 then begin s^.k0 := k1; Continue; end;
+      c_state_out_len := 2;
+      { BZ_GET_FAST_C(k1) }
+      if c_tPos >= UInt32(100000) * UInt32(ro_blockSize100k) then begin Result := BZ_TRUE; goto L_SAVE; end;
+      c_tPos := c_tt[c_tPos];
+      k1 := Int32(c_tPos and $FF);
+      c_tPos := c_tPos shr 8;
+      Inc(c_nblock_used);
+      if c_nblock_used = s_save_nblockPP then Continue;
+      if k1 <> c_k0 then begin c_k0 := k1; Continue; end;
 
-      s^.state_out_len := 2;
-      { BZ_GET_FAST(k1) }
-      if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
-      s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
-      s^.tPos := s^.tPos shr 8;
-      Inc(s^.nblock_used);
-      if s^.nblock_used = s^.save_nblock + 1 then Continue;
-      if k1 <> s^.k0 then begin s^.k0 := k1; Continue; end;
+      c_state_out_len := 3;
+      { BZ_GET_FAST_C(k1) }
+      if c_tPos >= UInt32(100000) * UInt32(ro_blockSize100k) then begin Result := BZ_TRUE; goto L_SAVE; end;
+      c_tPos := c_tt[c_tPos];
+      k1 := Int32(c_tPos and $FF);
+      c_tPos := c_tPos shr 8;
+      Inc(c_nblock_used);
+      if c_nblock_used = s_save_nblockPP then Continue;
+      if k1 <> c_k0 then begin c_k0 := k1; Continue; end;
 
-      s^.state_out_len := 3;
-      { BZ_GET_FAST(k1) }
-      if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
-      s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
-      s^.tPos := s^.tPos shr 8;
-      Inc(s^.nblock_used);
-      if s^.nblock_used = s^.save_nblock + 1 then Continue;
-      if k1 <> s^.k0 then begin s^.k0 := k1; Continue; end;
+      { BZ_GET_FAST_C(k1) }
+      if c_tPos >= UInt32(100000) * UInt32(ro_blockSize100k) then begin Result := BZ_TRUE; goto L_SAVE; end;
+      c_tPos := c_tt[c_tPos];
+      k1 := Int32(c_tPos and $FF);
+      c_tPos := c_tPos shr 8;
+      Inc(c_nblock_used);
+      c_state_out_len := k1 + 4;
 
-      { BZ_GET_FAST(k1) }
-      if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
-      s^.tPos := s^.tt[s^.tPos];
-      k1 := UChar(s^.tPos and $FF);
-      s^.tPos := s^.tPos shr 8;
-      Inc(s^.nblock_used);
-      s^.state_out_len := Int32(k1) + 4;
-
-      { BZ_GET_FAST(s^.k0) }
-      if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
-      s^.tPos := s^.tt[s^.tPos];
-      s^.k0 := Int32(s^.tPos and $FF);
-      s^.tPos := s^.tPos shr 8;
-      Inc(s^.nblock_used);
+      { BZ_GET_FAST_C(c_k0) }
+      if c_tPos >= UInt32(100000) * UInt32(ro_blockSize100k) then begin Result := BZ_TRUE; goto L_SAVE; end;
+      c_tPos := c_tt[c_tPos];
+      c_k0 := Int32(c_tPos and $FF);
+      c_tPos := c_tPos shr 8;
+      Inc(c_nblock_used);
     end; { while True - non-randomised }
+
+    L_RETURN_NOTR:
+    Result := BZ_FALSE;
+    L_SAVE:
+    { batch-update total_out_lo32 (one add per call instead of per byte) }
+    total_out_lo32_old := strm^.total_out_lo32;
+    strm^.total_out_lo32 := total_out_lo32_old + (avail_out_INIT - cs_avail_out);
+    if strm^.total_out_lo32 < total_out_lo32_old then Inc(strm^.total_out_hi32);
+    { save all cached locals back to s^ }
+    s^.calculatedBlockCRC := c_crc;
+    s^.state_out_ch       := c_state_out_ch;
+    s^.state_out_len      := c_state_out_len;
+    s^.nblock_used        := c_nblock_used;
+    s^.k0                 := c_k0;
+    s^.tt                 := c_tt;
+    s^.tPos               := c_tPos;
+    strm^.next_out        := cs_next_out;
+    strm^.avail_out       := cs_avail_out;
+    Exit;
   end;
 
   Result := BZ_FALSE;
@@ -298,8 +353,10 @@ end;
 // ---------------------------------------------------------------------------
 function unRLE_obuf_to_output_SMALL(s: PDState): Bool;
 var
-  k1: UChar;
+  k1  : UChar;
+  strm: Pbz_stream;  { cached — avoids double-deref in the hot output loop }
 begin
+  strm := s^.strm;
   if s^.blockRandomised <> 0 then
   begin
     { ---- randomised branch ---- }
@@ -307,15 +364,15 @@ begin
     begin
       while True do
       begin
-        if s^.strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
+        if strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
         if s^.state_out_len = 0 then Break;
-        PUChar(s^.strm^.next_out)^ := s^.state_out_ch;
+        PUChar(strm^.next_out)^ := s^.state_out_ch;
         BZ_UPDATE_CRC(s^.calculatedBlockCRC, s^.state_out_ch);
         Dec(s^.state_out_len);
-        Inc(s^.strm^.next_out);
-        Dec(s^.strm^.avail_out);
-        Inc(s^.strm^.total_out_lo32);
-        if s^.strm^.total_out_lo32 = 0 then Inc(s^.strm^.total_out_hi32);
+        Inc(strm^.next_out);
+        Dec(strm^.avail_out);
+        Inc(strm^.total_out_lo32);
+        if strm^.total_out_lo32 = 0 then Inc(strm^.total_out_hi32);
       end;
 
       if s^.nblock_used = s^.save_nblock + 1 then begin Result := BZ_FALSE; Exit; end;
@@ -387,7 +444,7 @@ begin
       Dec(s^.rNToGo);
       if s^.rNToGo = 1 then k1 := k1 xor 1;
       Inc(s^.nblock_used);
-      s^.state_out_len := Int32(k1) + 4;
+      s^.state_out_len := k1 + 4;
 
       { BZ_GET_SMALL(s^.k0) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
@@ -411,15 +468,15 @@ begin
     begin
       while True do
       begin
-        if s^.strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
+        if strm^.avail_out = 0 then begin Result := BZ_FALSE; Exit; end;
         if s^.state_out_len = 0 then Break;
-        PUChar(s^.strm^.next_out)^ := s^.state_out_ch;
+        PUChar(strm^.next_out)^ := s^.state_out_ch;
         BZ_UPDATE_CRC(s^.calculatedBlockCRC, s^.state_out_ch);
         Dec(s^.state_out_len);
-        Inc(s^.strm^.next_out);
-        Dec(s^.strm^.avail_out);
-        Inc(s^.strm^.total_out_lo32);
-        if s^.strm^.total_out_lo32 = 0 then Inc(s^.strm^.total_out_hi32);
+        Inc(strm^.next_out);
+        Dec(strm^.avail_out);
+        Inc(strm^.total_out_lo32);
+        if strm^.total_out_lo32 = 0 then Inc(strm^.total_out_hi32);
       end;
 
       if s^.nblock_used = s^.save_nblock + 1 then begin Result := BZ_FALSE; Exit; end;
@@ -459,7 +516,7 @@ begin
       k1 := UChar(BZ2_indexIntoF(Int32(s^.tPos), @s^.cftab[0]));
       s^.tPos := GET_LL(s, s^.tPos);
       Inc(s^.nblock_used);
-      s^.state_out_len := Int32(k1) + 4;
+      s^.state_out_len := k1 + 4;
 
       { BZ_GET_SMALL(s^.k0) }
       if s^.tPos >= UInt32(100000) * UInt32(s^.blockSize100k) then begin Result := BZ_TRUE; Exit; end;
@@ -542,7 +599,21 @@ var
   sel_tmp   : UChar;
   { pointer-reversal temp }
   pr_tmp    : Int32;
+  { BZ_GET_FAST_C pattern: cache bsBuff/bsLive/strm to reduce pointer reloads.
+    bsBuff and bsLive are accessed in every GET_BITS call throughout this function.
+    FPC cannot keep c_bsBuff / c_bsLive in registers across goto labels, so
+    caching them as locals reduces the per-access cost from a struct-field memory
+    load via rbx (64-bit pointer + offset) to a simple stack-slot load.
+    c_strm caches the strm pointer to avoid the double indirection c_strm^.xxx. }
+  c_bsBuff  : UInt32;
+  c_bsLive  : Int32;
+  c_strm    : Pbz_stream;
 begin
+  FillChar(pos, SizeOf(pos), 0);
+  { Restore cached bit-buffer locals from s^ }
+  c_bsBuff := s^.bsBuff;
+  c_bsLive := s^.bsLive;
+  c_strm   := s^.strm;
   { ---- Initialise save area on first call ---- }
   if s^.state = BZ_X_MAGIC_1 then
   begin
@@ -653,18 +724,18 @@ begin
   s^.state := BZ_X_MAGIC_1;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> BZ_HDR_B then begin retVal := BZ_DATA_ERROR_MAGIC; goto save_state_and_return; end;
 
@@ -673,18 +744,18 @@ begin
   s^.state := BZ_X_MAGIC_2;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> BZ_HDR_Z then begin retVal := BZ_DATA_ERROR_MAGIC; goto save_state_and_return; end;
 
@@ -693,18 +764,18 @@ begin
   s^.state := BZ_X_MAGIC_3;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> BZ_HDR_h then begin retVal := BZ_DATA_ERROR_MAGIC; goto save_state_and_return; end;
 
@@ -713,18 +784,18 @@ begin
   s^.state := BZ_X_MAGIC_4;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      s^.blockSize100k := Int32((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      s^.blockSize100k := Int32((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if (s^.blockSize100k < (BZ_HDR_0 + 1)) or (s^.blockSize100k > (BZ_HDR_0 + 9)) then
     begin retVal := BZ_DATA_ERROR_MAGIC; goto save_state_and_return; end;
@@ -732,16 +803,16 @@ begin
 
   if s^.smallDecompress <> 0 then
   begin
-    s^.ll16 := PUInt16(s^.strm^.bzalloc(s^.strm^.opaque,
+    s^.ll16 := PUInt16(c_strm^.bzalloc(c_strm^.opaque,
                  s^.blockSize100k * 100000 * SizeOf(UInt16), 1));
-    s^.ll4  := PUChar(s^.strm^.bzalloc(s^.strm^.opaque,
+    s^.ll4  := PUChar(c_strm^.bzalloc(c_strm^.opaque,
                  ((1 + s^.blockSize100k * 100000) shr 1) * SizeOf(UChar), 1));
     if (s^.ll16 = nil) or (s^.ll4 = nil) then
       begin retVal := BZ_MEM_ERROR; goto save_state_and_return; end;
   end
   else
   begin
-    s^.tt := PUInt32(s^.strm^.bzalloc(s^.strm^.opaque,
+    s^.tt := PUInt32(c_strm^.bzalloc(c_strm^.opaque,
                s^.blockSize100k * 100000 * SizeOf(UInt32), 1));
     if s^.tt = nil then
       begin retVal := BZ_MEM_ERROR; goto save_state_and_return; end;
@@ -754,18 +825,18 @@ begin
   s^.state := BZ_X_BLKHDR_1;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc = $17 then goto L_endhdr_2;
   if uc <> $31 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
@@ -775,18 +846,18 @@ begin
   s^.state := BZ_X_BLKHDR_2;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $41 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -795,18 +866,18 @@ begin
   s^.state := BZ_X_BLKHDR_3;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $59 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -815,18 +886,18 @@ begin
   s^.state := BZ_X_BLKHDR_4;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $26 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -835,18 +906,18 @@ begin
   s^.state := BZ_X_BLKHDR_5;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $53 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -855,22 +926,24 @@ begin
   s^.state := BZ_X_BLKHDR_6;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $59 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
   Inc(s^.currBlockNo);
+  if s^.verbosity >= 2 then
+    Write(ErrOutput, #10, '    [', s^.currBlockNo, ': huff+mtf ');
 
   { Assemble storedBlockCRC from 4 bytes }
   s^.storedBlockCRC := 0;
@@ -880,18 +953,18 @@ begin
   s^.state := BZ_X_BCRC_1;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedBlockCRC := (s^.storedBlockCRC shl 8) or UInt32(uc);
 
@@ -900,18 +973,18 @@ begin
   s^.state := BZ_X_BCRC_2;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedBlockCRC := (s^.storedBlockCRC shl 8) or UInt32(uc);
 
@@ -920,18 +993,18 @@ begin
   s^.state := BZ_X_BCRC_3;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedBlockCRC := (s^.storedBlockCRC shl 8) or UInt32(uc);
 
@@ -940,18 +1013,18 @@ begin
   s^.state := BZ_X_BCRC_4;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedBlockCRC := (s^.storedBlockCRC shl 8) or UInt32(uc);
 
@@ -960,18 +1033,18 @@ begin
   s^.state := BZ_X_RANDBIT;
   while True do
   begin
-    if s^.bsLive >= 1 then
+    if c_bsLive >= 1 then
     begin
-      s^.blockRandomised := Bool((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-      Dec(s^.bsLive, 1);
+      s^.blockRandomised := Bool((c_bsBuff shr (c_bsLive - 1)) and 1);
+      Dec(c_bsLive, 1);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
 
   { Assemble origPtr from 3 bytes }
@@ -982,18 +1055,18 @@ begin
   s^.state := BZ_X_ORIGPTR_1;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.origPtr := (s^.origPtr shl 8) or Int32(uc);
 
@@ -1002,18 +1075,18 @@ begin
   s^.state := BZ_X_ORIGPTR_2;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.origPtr := (s^.origPtr shl 8) or Int32(uc);
 
@@ -1022,18 +1095,18 @@ begin
   s^.state := BZ_X_ORIGPTR_3;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.origPtr := (s^.origPtr shl 8) or Int32(uc);
 
@@ -1051,18 +1124,18 @@ begin
     s^.state := BZ_X_MAPPING_1;
     while True do
     begin
-      if s^.bsLive >= 1 then
+      if c_bsLive >= 1 then
       begin
-        uc := UChar((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-        Dec(s^.bsLive, 1);
+        uc := UChar((c_bsBuff shr (c_bsLive - 1)) and 1);
+        Dec(c_bsLive, 1);
         Break;
       end;
-      if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-      s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-      Inc(s^.bsLive, 8);
-      Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-      Inc(s^.strm^.total_in_lo32);
-      if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+      if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+      c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+      Inc(c_bsLive, 8);
+      Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+      Inc(c_strm^.total_in_lo32);
+      if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
     end;
     if uc = 1 then s^.inUse16[i] := BZ_TRUE else s^.inUse16[i] := BZ_FALSE;
     Inc(i);
@@ -1083,18 +1156,18 @@ begin
         s^.state := BZ_X_MAPPING_2;
         while True do
         begin
-          if s^.bsLive >= 1 then
+          if c_bsLive >= 1 then
           begin
-            uc := UChar((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-            Dec(s^.bsLive, 1);
+            uc := UChar((c_bsBuff shr (c_bsLive - 1)) and 1);
+            Dec(c_bsLive, 1);
             Break;
           end;
-          if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-          s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-          Inc(s^.bsLive, 8);
-          Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-          Inc(s^.strm^.total_in_lo32);
-          if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+          if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+          c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+          Inc(c_bsLive, 8);
+          Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+          Inc(c_strm^.total_in_lo32);
+          if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
         end;
         if uc = 1 then s^.inUse[i * 16 + j] := BZ_TRUE;
         Inc(j);
@@ -1114,18 +1187,18 @@ begin
   s^.state := BZ_X_SELECTOR_1;
   while True do
   begin
-    if s^.bsLive >= 3 then
+    if c_bsLive >= 3 then
     begin
-      nGroups := Int32((s^.bsBuff shr (s^.bsLive - 3)) and 7);
-      Dec(s^.bsLive, 3);
+      nGroups := Int32((c_bsBuff shr (c_bsLive - 3)) and 7);
+      Dec(c_bsLive, 3);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if (nGroups < 2) or (nGroups > BZ_N_GROUPS) then
     begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
@@ -1135,18 +1208,18 @@ begin
   s^.state := BZ_X_SELECTOR_2;
   while True do
   begin
-    if s^.bsLive >= 15 then
+    if c_bsLive >= 15 then
     begin
-      nSelectors := Int32((s^.bsBuff shr (s^.bsLive - 15)) and $7FFF);
-      Dec(s^.bsLive, 15);
+      nSelectors := Int32((c_bsBuff shr (c_bsLive - 15)) and $7FFF);
+      Dec(c_bsLive, 15);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if nSelectors < 1 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -1161,18 +1234,18 @@ begin
       s^.state := BZ_X_SELECTOR_3;
       while True do
       begin
-        if s^.bsLive >= 1 then
+        if c_bsLive >= 1 then
         begin
-          uc := UChar((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-          Dec(s^.bsLive, 1);
+          uc := UChar((c_bsBuff shr (c_bsLive - 1)) and 1);
+          Dec(c_bsLive, 1);
           Break;
         end;
-        if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-        s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-        Inc(s^.bsLive, 8);
-        Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-        Inc(s^.strm^.total_in_lo32);
-        if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+        if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+        c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+        Inc(c_bsLive, 8);
+        Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+        Inc(c_strm^.total_in_lo32);
+        if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
       end;
       if uc = 0 then Break;
       Inc(j);
@@ -1207,18 +1280,18 @@ begin
     s^.state := BZ_X_CODING_1;
     while True do
     begin
-      if s^.bsLive >= 5 then
+      if c_bsLive >= 5 then
       begin
-        curr := Int32((s^.bsBuff shr (s^.bsLive - 5)) and $1F);
-        Dec(s^.bsLive, 5);
+        curr := Int32((c_bsBuff shr (c_bsLive - 5)) and $1F);
+        Dec(c_bsLive, 5);
         Break;
       end;
-      if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-      s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-      Inc(s^.bsLive, 8);
-      Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-      Inc(s^.strm^.total_in_lo32);
-      if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+      if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+      c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+      Inc(c_bsLive, 8);
+      Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+      Inc(c_strm^.total_in_lo32);
+      if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
     end;
     i := 0;
     while i < alphaSize do
@@ -1232,18 +1305,18 @@ begin
         s^.state := BZ_X_CODING_2;
         while True do
         begin
-          if s^.bsLive >= 1 then
+          if c_bsLive >= 1 then
           begin
-            uc := UChar((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-            Dec(s^.bsLive, 1);
+            uc := UChar((c_bsBuff shr (c_bsLive - 1)) and 1);
+            Dec(c_bsLive, 1);
             Break;
           end;
-          if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-          s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-          Inc(s^.bsLive, 8);
-          Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-          Inc(s^.strm^.total_in_lo32);
-          if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+          if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+          c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+          Inc(c_bsLive, 8);
+          Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+          Inc(c_strm^.total_in_lo32);
+          if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
         end;
         if uc = 0 then Break;
         { GET_BIT(BZ_X_CODING_3, uc) }
@@ -1251,18 +1324,18 @@ begin
         s^.state := BZ_X_CODING_3;
         while True do
         begin
-          if s^.bsLive >= 1 then
+          if c_bsLive >= 1 then
           begin
-            uc := UChar((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-            Dec(s^.bsLive, 1);
+            uc := UChar((c_bsBuff shr (c_bsLive - 1)) and 1);
+            Dec(c_bsLive, 1);
             Break;
           end;
-          if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-          s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-          Inc(s^.bsLive, 8);
-          Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-          Inc(s^.strm^.total_in_lo32);
-          if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+          if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+          c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+          Inc(c_bsLive, 8);
+          Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+          Inc(c_strm^.total_in_lo32);
+          if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
         end;
         if uc = 0 then Inc(curr) else Dec(curr);
       end;
@@ -1333,18 +1406,18 @@ begin
   s^.state := BZ_X_MTF_1;
   while True do
   begin
-    if s^.bsLive >= zn then
+    if c_bsLive >= zn then
     begin
-      zvec := Int32((s^.bsBuff shr (s^.bsLive - zn)) and ((1 shl zn) - 1));
-      Dec(s^.bsLive, zn);
+      zvec := Int32((c_bsBuff shr (c_bsLive - zn)) and ((1 shl zn) - 1));
+      Dec(c_bsLive, zn);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   while True do
   begin
@@ -1355,18 +1428,18 @@ begin
     s^.state := BZ_X_MTF_2;
     while True do
     begin
-      if s^.bsLive >= 1 then
+      if c_bsLive >= 1 then
       begin
-        zj := Int32((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-        Dec(s^.bsLive, 1);
+        zj := Int32((c_bsBuff shr (c_bsLive - 1)) and 1);
+        Dec(c_bsLive, 1);
         Break;
       end;
-      if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-      s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-      Inc(s^.bsLive, 8);
-      Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-      Inc(s^.strm^.total_in_lo32);
-      if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+      if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+      c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+      Inc(c_bsLive, 8);
+      Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+      Inc(c_strm^.total_in_lo32);
+      if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
     end;
     zvec := (zvec shl 1) or zj;
   end;
@@ -1411,18 +1484,18 @@ begin
         s^.state := BZ_X_MTF_3;
         while True do
         begin
-          if s^.bsLive >= zn then
+          if c_bsLive >= zn then
           begin
-            zvec := Int32((s^.bsBuff shr (s^.bsLive - zn)) and ((1 shl zn) - 1));
-            Dec(s^.bsLive, zn);
+            zvec := Int32((c_bsBuff shr (c_bsLive - zn)) and ((1 shl zn) - 1));
+            Dec(c_bsLive, zn);
             Break;
           end;
-          if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-          s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-          Inc(s^.bsLive, 8);
-          Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-          Inc(s^.strm^.total_in_lo32);
-          if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+          if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+          c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+          Inc(c_bsLive, 8);
+          Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+          Inc(c_strm^.total_in_lo32);
+          if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
         end;
         while True do
         begin
@@ -1433,18 +1506,18 @@ begin
           s^.state := BZ_X_MTF_4;
           while True do
           begin
-            if s^.bsLive >= 1 then
+            if c_bsLive >= 1 then
             begin
-              zj := Int32((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-              Dec(s^.bsLive, 1);
+              zj := Int32((c_bsBuff shr (c_bsLive - 1)) and 1);
+              Dec(c_bsLive, 1);
               Break;
             end;
-            if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-            s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-            Inc(s^.bsLive, 8);
-            Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-            Inc(s^.strm^.total_in_lo32);
-            if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+            if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+            c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+            Inc(c_bsLive, 8);
+            Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+            Inc(c_strm^.total_in_lo32);
+            if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
           end;
           zvec := (zvec shl 1) or zj;
         end;
@@ -1571,18 +1644,18 @@ begin
       s^.state := BZ_X_MTF_5;
       while True do
       begin
-        if s^.bsLive >= zn then
+        if c_bsLive >= zn then
         begin
-          zvec := Int32((s^.bsBuff shr (s^.bsLive - zn)) and ((1 shl zn) - 1));
-          Dec(s^.bsLive, zn);
+          zvec := Int32((c_bsBuff shr (c_bsLive - zn)) and ((1 shl zn) - 1));
+          Dec(c_bsLive, zn);
           Break;
         end;
-        if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-        s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-        Inc(s^.bsLive, 8);
-        Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-        Inc(s^.strm^.total_in_lo32);
-        if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+        if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+        c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+        Inc(c_bsLive, 8);
+        Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+        Inc(c_strm^.total_in_lo32);
+        if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
       end;
       while True do
       begin
@@ -1593,18 +1666,18 @@ begin
         s^.state := BZ_X_MTF_6;
         while True do
         begin
-          if s^.bsLive >= 1 then
+          if c_bsLive >= 1 then
           begin
-            zj := Int32((s^.bsBuff shr (s^.bsLive - 1)) and 1);
-            Dec(s^.bsLive, 1);
+            zj := Int32((c_bsBuff shr (c_bsLive - 1)) and 1);
+            Dec(c_bsLive, 1);
             Break;
           end;
-          if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-          s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-          Inc(s^.bsLive, 8);
-          Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-          Inc(s^.strm^.total_in_lo32);
-          if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+          if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+          c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+          Inc(c_bsLive, 8);
+          Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+          Inc(c_strm^.total_in_lo32);
+          if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
         end;
         zvec := (zvec shl 1) or zj;
       end;
@@ -1639,6 +1712,7 @@ begin
   s^.state_out_ch  := 0;
   BZ_INITIALISE_CRC(s^.calculatedBlockCRC);
   s^.state := BZ_X_OUTPUT;
+  if s^.verbosity >= 2 then Write(ErrOutput, 'rt+rld');
 
   if s^.smallDecompress <> 0 then
   begin
@@ -1748,18 +1822,18 @@ begin
   s^.state := BZ_X_ENDHDR_2;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $72 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -1767,18 +1841,18 @@ begin
   s^.state := BZ_X_ENDHDR_3;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $45 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -1786,18 +1860,18 @@ begin
   s^.state := BZ_X_ENDHDR_4;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $38 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -1805,18 +1879,18 @@ begin
   s^.state := BZ_X_ENDHDR_5;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $50 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -1824,18 +1898,18 @@ begin
   s^.state := BZ_X_ENDHDR_6;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   if uc <> $90 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
@@ -1846,18 +1920,18 @@ begin
   s^.state := BZ_X_CCRC_1;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedCombinedCRC := (s^.storedCombinedCRC shl 8) or UInt32(uc);
 
@@ -1865,18 +1939,18 @@ begin
   s^.state := BZ_X_CCRC_2;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedCombinedCRC := (s^.storedCombinedCRC shl 8) or UInt32(uc);
 
@@ -1884,18 +1958,18 @@ begin
   s^.state := BZ_X_CCRC_3;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedCombinedCRC := (s^.storedCombinedCRC shl 8) or UInt32(uc);
 
@@ -1903,18 +1977,18 @@ begin
   s^.state := BZ_X_CCRC_4;
   while True do
   begin
-    if s^.bsLive >= 8 then
+    if c_bsLive >= 8 then
     begin
-      uc := UChar((s^.bsBuff shr (s^.bsLive - 8)) and $FF);
-      Dec(s^.bsLive, 8);
+      uc := UChar((c_bsBuff shr (c_bsLive - 8)) and $FF);
+      Dec(c_bsLive, 8);
       Break;
     end;
-    if s^.strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
-    s^.bsBuff := (s^.bsBuff shl 8) or UInt32(PUChar(s^.strm^.next_in)^);
-    Inc(s^.bsLive, 8);
-    Inc(s^.strm^.next_in); Dec(s^.strm^.avail_in);
-    Inc(s^.strm^.total_in_lo32);
-    if s^.strm^.total_in_lo32 = 0 then Inc(s^.strm^.total_in_hi32);
+    if c_strm^.avail_in = 0 then begin retVal := BZ_OK; goto save_state_and_return; end;
+    c_bsBuff := (c_bsBuff shl 8) or UInt32(PUChar(c_strm^.next_in)^);
+    Inc(c_bsLive, 8);
+    Inc(c_strm^.next_in); Dec(c_strm^.avail_in);
+    Inc(c_strm^.total_in_lo32);
+    if c_strm^.total_in_lo32 = 0 then Inc(c_strm^.total_in_hi32);
   end;
   s^.storedCombinedCRC := (s^.storedCombinedCRC shl 8) or UInt32(uc);
 
@@ -1926,6 +2000,9 @@ begin
 
   { ---- Save state and return ---- }
   save_state_and_return:
+  { Save cached bit-buffer locals back to s^ }
+  s^.bsBuff := c_bsBuff;
+  s^.bsLive := c_bsLive;
   s^.save_i          := i;
   s^.save_j          := j;
   s^.save_t          := t;

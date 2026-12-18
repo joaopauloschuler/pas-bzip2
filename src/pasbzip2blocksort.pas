@@ -98,28 +98,72 @@ begin
   end;
 end;
 
+// Phase 11.14: extract the 3-way partition inner loop into a separate
+// non-inline procedure.  In the combined fallbackQSort3, FPC commits all 5
+// callee-saved GPRs to unLo/unHi/n/med/t and spills fmap_/eclass_/ltLo/gtHi
+// to the stack, costing 2-4 loads per hot-path iteration.  In the extracted
+// helper, the 4 in/out values are packed in a single TFBPartResult record so
+// only ONE output pointer is needed.  This frees enough registers for FPC to
+// keep fmap and eclass alive throughout the hot partition loops.
+type
+  TFBPartResult = record
+    unLo, ltLo, unHi, gtHi: Int32;
+  end;
+  PFBPartResult = ^TFBPartResult;
+
+procedure fallbackPartition(fmap: PUInt32; eclass: PUInt32;
+                             med: UInt32; res: PFBPartResult);
+var
+  unLo, unHi, ltLo, gtHi, n: Int32;
+  t: UInt32;
+begin
+  unLo := res^.unLo;
+  ltLo := res^.ltLo;
+  unHi := res^.unHi;
+  gtHi := res^.gtHi;
+  while True do begin
+    while True do begin
+      if unLo > unHi then break;
+      n := Int32(eclass[fmap[unLo]]) - Int32(med);
+      if n = 0 then begin
+        t := fmap[unLo]; fmap[unLo] := fmap[ltLo]; fmap[ltLo] := t;
+        Inc(ltLo); Inc(unLo);
+        continue;
+      end;
+      if n > 0 then break;
+      Inc(unLo);
+    end;
+    while True do begin
+      if unLo > unHi then break;
+      n := Int32(eclass[fmap[unHi]]) - Int32(med);
+      if n = 0 then begin
+        t := fmap[unHi]; fmap[unHi] := fmap[gtHi]; fmap[gtHi] := t;
+        Dec(gtHi); Dec(unHi);
+        continue;
+      end;
+      if n < 0 then break;
+      Dec(unHi);
+    end;
+    if unLo > unHi then break;
+    t := fmap[unLo]; fmap[unLo] := fmap[unHi]; fmap[unHi] := t;
+    Inc(unLo); Dec(unHi);
+  end;
+  res^.unLo := unLo;
+  res^.ltLo := ltLo;
+  res^.unHi := unHi;
+  res^.gtHi := gtHi;
+end;
+
 procedure fallbackQSort3(fmap: PUInt32; eclass: PUInt32; loSt, hiSt: Int32);
 var
-  unLo, unHi, ltLo, gtHi, n, m: Int32;
+  pres: TFBPartResult;
+  n, m: Int32;
   sp, lo, hi: Int32;
+  zzp1, zzp2, zzn: Int32;
   med, r, r3: UInt32;
+  t: UInt32;
   stackLo: array[0..FALLBACK_QSORT_STACK_SIZE-1] of Int32;
   stackHi: array[0..FALLBACK_QSORT_STACK_SIZE-1] of Int32;
-
-  procedure fswap(var a, b: UInt32); inline;
-  var t: UInt32;
-  begin t := a; a := b; b := t; end;
-
-  procedure fvswap(zzp1, zzp2, zzn: Int32); inline;
-  begin
-    while zzn > 0 do begin
-      fswap(fmap[zzp1], fmap[zzp2]);
-      Inc(zzp1); Inc(zzp2); Dec(zzn);
-    end;
-  end;
-
-  function fmin(a, b: Int32): Int32; inline;
-  begin if a < b then fmin := a else fmin := b; end;
 
 begin
   r  := 0;
@@ -143,45 +187,33 @@ begin
     else if r3 = 1 then med := eclass[fmap[(lo+hi) shr 1]]
     else                med := eclass[fmap[hi]];
 
-    unLo := lo; ltLo := lo;
-    unHi := hi; gtHi := hi;
+    pres.unLo := lo; pres.ltLo := lo;
+    pres.unHi := hi; pres.gtHi := hi;
 
-    while True do begin
-      while True do begin
-        if unLo > unHi then break;
-        n := Int32(eclass[fmap[unLo]]) - Int32(med);
-        if n = 0 then begin
-          fswap(fmap[unLo], fmap[ltLo]);
-          Inc(ltLo); Inc(unLo);
-          continue;
-        end;
-        if n > 0 then break;
-        Inc(unLo);
-      end;
-      while True do begin
-        if unLo > unHi then break;
-        n := Int32(eclass[fmap[unHi]]) - Int32(med);
-        if n = 0 then begin
-          fswap(fmap[unHi], fmap[gtHi]);
-          Dec(gtHi); Dec(unHi);
-          continue;
-        end;
-        if n < 0 then break;
-        Dec(unHi);
-      end;
-      if unLo > unHi then break;
-      fswap(fmap[unLo], fmap[unHi]); Inc(unLo); Dec(unHi);
+    // Extract hot partition loop so fmap/eclass stay in registers.
+    fallbackPartition(fmap, eclass, med, @pres);
+
+    AssertD(Bool(Ord(pres.unHi = pres.unLo - 1)), 'fallbackQSort3(2)');
+
+    if pres.gtHi < pres.ltLo then continue;
+
+    // fvswap(lo, unLo-n, n) where n = fmin(ltLo-lo, unLo-ltLo) — inlined
+    n := pres.ltLo - lo; if pres.unLo - pres.ltLo < n then n := pres.unLo - pres.ltLo;
+    zzp1 := lo; zzp2 := pres.unLo - n; zzn := n;
+    while zzn > 0 do begin
+      t := fmap[zzp1]; fmap[zzp1] := fmap[zzp2]; fmap[zzp2] := t;
+      Inc(zzp1); Inc(zzp2); Dec(zzn);
     end;
 
-    AssertD(Bool(Ord(unHi = unLo - 1)), 'fallbackQSort3(2)');
+    m := hi - pres.gtHi; if pres.gtHi - pres.unHi < m then m := pres.gtHi - pres.unHi;
+    zzp1 := pres.unLo; zzp2 := hi - m + 1; zzn := m;
+    while zzn > 0 do begin
+      t := fmap[zzp1]; fmap[zzp1] := fmap[zzp2]; fmap[zzp2] := t;
+      Inc(zzp1); Inc(zzp2); Dec(zzn);
+    end;
 
-    if gtHi < ltLo then continue;
-
-    n := fmin(ltLo - lo, unLo - ltLo); fvswap(lo, unLo - n, n);
-    m := fmin(hi - gtHi, gtHi - unHi); fvswap(unLo, hi - m + 1, m);
-
-    n := lo + unLo - ltLo - 1;
-    m := hi - (gtHi - unHi) + 1;
+    n := lo + pres.unLo - pres.ltLo - 1;
+    m := hi - (pres.gtHi - pres.unHi) + 1;
 
     if n - lo > hi - m then begin
       stackLo[sp] := lo; stackHi[sp] := n; Inc(sp);
@@ -193,37 +225,126 @@ begin
   end;
 end;
 
+// Assign bucket IDs for one refinement level. Extracted from fallbackSort so
+// FPC can keep i in a register (the outer frame commits all callee-saves).
+// For each position i: if BH[i] is set, that position starts a new bucket (j := i).
+// We write: eclass[fmap[i] - H mod nblock] := j  (the bucket-start position).
+procedure fbAssignBucketIDs(fmap: PUInt32; eclass: PUInt32; bhtab: PUInt32;
+                             nblock: Int32; H: Int32); inline;
+var
+  i, j, k: Int32;
+begin
+  j := 0;
+  for i := 0 to nblock-1 do begin
+    if (bhtab[i shr 5] and (UInt32(1) shl (i and 31))) <> 0 then j := i;
+    k := Int32(fmap[i]) - H;
+    if k < 0 then Inc(k, nblock);
+    eclass[k] := UInt32(j);
+  end;
+end;
+
+// Scan a sorted bucket [l..r] and set BH header bits where the sort key changes.
+// Extracted from fallbackSort so FPC can keep i in a register.
+procedure fbMarkBucketHeaders(fmap: PUInt32; eclass: PUInt32; bhtab: PUInt32;
+                               l: Int32; r: Int32); inline;
+var
+  i, cc, ec: Int32;
+begin
+  cc := -1;
+  for i := l to r do begin
+    ec := Int32(eclass[fmap[i]]);  // compute once; avoids double load on branch taken
+    if cc <> ec then begin
+      cc := ec;
+      bhtab[i shr 5] := bhtab[i shr 5] or (UInt32(1) shl (i and 31));
+    end;
+  end;
+end;
+
+// Scan forward past all set BH bits (find the first clear bit >= k).
+// Extracted from fallbackSort so FPC can keep bhtab/k in registers here.
+function fbScanToNextClear(bhtab: PUInt32; k: Int32): Int32; inline;
+begin
+  // Advance past any bits that are 1 in the current word
+  while ((bhtab[k shr 5] and (UInt32(1) shl (k and 31))) <> 0) and ((k and 31) <> 0) do Inc(k);
+  if (bhtab[k shr 5] and (UInt32(1) shl (k and 31))) <> 0 then begin
+    while bhtab[k shr 5] = $FFFFFFFF do Inc(k, 32);
+    while (bhtab[k shr 5] and (UInt32(1) shl (k and 31))) <> 0 do Inc(k);
+  end;
+  fbScanToNextClear := k;
+end;
+
+// Scan forward past all clear BH bits (find the first set bit >= k).
+// Extracted from fallbackSort so FPC can keep bhtab/k in registers here.
+function fbScanToNextSet(bhtab: PUInt32; k: Int32): Int32; inline;
+begin
+  while ((bhtab[k shr 5] and (UInt32(1) shl (k and 31))) = 0) and ((k and 31) <> 0) do Inc(k);
+  if (bhtab[k shr 5] and (UInt32(1) shl (k and 31))) = 0 then begin
+    while bhtab[k shr 5] = $00000000 do Inc(k, 32);
+    while (bhtab[k shr 5] and (UInt32(1) shl (k and 31))) = 0 do Inc(k);
+  end;
+  fbScanToNextSet := k;
+end;
+
+{ Phase 11.18: extract the exponential radix-sort refinement loop from
+  fallbackSort into a separate procedure so that FPC can allocate dedicated
+  registers for fmap/eclass/bhtab.
+
+  In fallbackSort the large stack arrays (ftab[257], ftabCopy[256]) force FPC
+  to use rbp as frame pointer. All 5 callee-saved registers are then committed:
+  r12=l, rbx=r, r13=nNotDone, r14=H, r15=i (for init/recon loops). This
+  leaves no register for bhtab, fmap, or eclass — all three are spilled to
+  the stack and reloaded on every inner bhtab scan iteration.
+
+  In this extracted helper with only 4 parameters (fmap, eclass, bhtab, nblock):
+  - rdi=fmap, rsi=eclass, rdx=bhtab — all stay in registers throughout!
+  - The 5 callee-saved registers are available for H, nNotDone, r, l, k.
+
+  NOT inline: must be a real function call to get its own register frame. }
+procedure fallbackSortLoop(fmap: PUInt32; eclass: PUInt32;
+                            bhtab: PUInt32; nblock: Int32);
+var
+  H, k, l, r, nNotDone: Int32;
+begin
+  H := 1;
+  while True do begin
+    fbAssignBucketIDs(fmap, eclass, bhtab, nblock, H);
+
+    nNotDone := 0;
+    r := -1;
+    while True do begin
+      k := fbScanToNextClear(bhtab, r + 1);
+      l := k - 1;
+      if l >= nblock then break;
+      k := fbScanToNextSet(bhtab, k);
+      r := k - 1;
+      if r >= nblock then break;
+
+      if r > l then begin
+        Inc(nNotDone, r - l + 1);
+        fallbackQSort3(fmap, eclass, l, r);
+        fbMarkBucketHeaders(fmap, eclass, bhtab, l, r);
+      end;
+    end;
+
+    H := H * 2;
+    if (H > nblock) or (nNotDone = 0) then break;
+  end;
+end;
+
 procedure fallbackSort(fmap: PUInt32; eclass: PUInt32; bhtab: PUInt32;
                        nblock: Int32; {%H-}verb: Int32);
 var
   ftab:     array[0..256] of Int32;
   ftabCopy: array[0..255] of Int32;
-  H, i, j, k, l, r, cc, cc1: Int32;
-  nNotDone: Int32;
+  i, j, k: Int32;
   nBhtab: Int32;
   eclass8: PUChar;
-
-  procedure SET_BH(zz: Int32); inline;
-  begin bhtab[zz shr 5] := bhtab[zz shr 5] or  (UInt32(1) shl (zz and 31)); end;
-
-  procedure CLEAR_BH(zz: Int32); inline;
-  begin bhtab[zz shr 5] := bhtab[zz shr 5] and not (UInt32(1) shl (zz and 31)); end;
-
-  function ISSET_BH(zz: Int32): Bool; inline;
-  begin
-    if (bhtab[zz shr 5] and (UInt32(1) shl (zz and 31))) <> 0 then
-      ISSET_BH := BZ_TRUE
-    else
-      ISSET_BH := BZ_FALSE;
-  end;
-
-  function WORD_BH(zz: Int32): UInt32; inline;
-  begin WORD_BH := bhtab[zz shr 5]; end;
-
-  function UNALIGNED_BH(zz: Int32): Int32; inline;
-  begin UNALIGNED_BH := zz and $01F; end;
+  // Local copy of bhtab pointer; no longer used for closure capture.
+  // cc, cc1 eliminated — those vars now live in the extracted helper functions.
+  bhtab_: PUInt32;
 
 begin
+  bhtab_ := bhtab;
   eclass8 := PUChar(eclass);
 
   // Initial 1-char radix sort to generate fmap and BH bits
@@ -240,62 +361,22 @@ begin
   end;
 
   nBhtab := 2 + (nblock div 32);
-  for i := 0 to nBhtab-1 do bhtab[i] := 0;
-  for i := 0 to 255 do SET_BH(ftab[i]);
+  for i := 0 to nBhtab-1 do bhtab_[i] := 0;
+  // SET_BH inlined: bhtab_[zz shr 5] |= (1 shl (zz and 31))
+  for i := 0 to 255 do
+    bhtab_[ftab[i] shr 5] := bhtab_[ftab[i] shr 5] or (UInt32(1) shl (ftab[i] and 31));
 
-  // Sentinel bits for block-end detection
+  // Sentinel bits for block-end detection — SET_BH / CLEAR_BH inlined
   for i := 0 to 31 do begin
-    SET_BH(nblock + 2*i);
-    CLEAR_BH(nblock + 2*i + 1);
+    j := nblock + 2*i;
+    bhtab_[j shr 5] := bhtab_[j shr 5] or (UInt32(1) shl (j and 31));
+    j := nblock + 2*i + 1;
+    bhtab_[j shr 5] := bhtab_[j shr 5] and not (UInt32(1) shl (j and 31));
   end;
 
-  // Exponential radix sort — log(N) refinement loop
-  H := 1;
-  while True do begin
-    j := 0;
-    for i := 0 to nblock-1 do begin
-      if ISSET_BH(i) <> 0 then j := i;
-      k := Int32(fmap[i]) - H;
-      if k < 0 then Inc(k, nblock);
-      eclass[k] := UInt32(j);
-    end;
-
-    nNotDone := 0;
-    r := -1;
-    while True do begin
-      // Find the next non-singleton bucket
-      k := r + 1;
-      while (ISSET_BH(k) <> 0) and (UNALIGNED_BH(k) <> 0) do Inc(k);
-      if ISSET_BH(k) <> 0 then begin
-        while WORD_BH(k) = $FFFFFFFF do Inc(k, 32);
-        while ISSET_BH(k) <> 0 do Inc(k);
-      end;
-      l := k - 1;
-      if l >= nblock then break;
-      while (ISSET_BH(k) = 0) and (UNALIGNED_BH(k) <> 0) do Inc(k);
-      if ISSET_BH(k) = 0 then begin
-        while WORD_BH(k) = $00000000 do Inc(k, 32);
-        while ISSET_BH(k) = 0 do Inc(k);
-      end;
-      r := k - 1;
-      if r >= nblock then break;
-
-      // [l, r] brackets the current bucket
-      if r > l then begin
-        Inc(nNotDone, r - l + 1);
-        fallbackQSort3(fmap, eclass, l, r);
-        // Scan bucket and generate header bits
-        cc := -1;
-        for i := l to r do begin
-          cc1 := Int32(eclass[fmap[i]]);
-          if cc <> cc1 then begin SET_BH(i); cc := cc1; end;
-        end;
-      end;
-    end;
-
-    H := H * 2;
-    if (H > nblock) or (nNotDone = 0) then break;
-  end;
+  // Phase 11.18: hot refinement loop extracted to fallbackSortLoop so FPC
+  // can keep fmap/eclass/bhtab in rdi/rsi/rdx throughout.
+  fallbackSortLoop(fmap, eclass, bhtab_, nblock);
 
   // Reconstruct original block in eclass8[0..nblock-1]
   j := 0;
@@ -311,8 +392,28 @@ end;
 // Main sort helpers — O(N^2 log N), faster for non-repetitive blocks
 // ---------------------------------------------------------------------------
 
+// mainGtU — suffix comparison for BZ2_blockSort.
+// NOT inline: with 6 register parameters (all fit in x86_64 SysV %rdi..%r9),
+// FPC keeps block (%rdx) and quadrant (%rcx) in registers throughout the
+// function body. The inlined version caused FPC to spill both pointers to the
+// stack (reloaded 2× per byte comparison) because mainSimpleSort had too many
+// live variables. The function-call overhead (~14 cycles) is outweighed by the
+// savings on comparisons longer than ~5 bytes.
+//
+// Phase 11.16: when compiled with -dAVX2, the implementation is provided by
+// hand-written x86-64 assembly in pasbzip2maingtu.s that eliminates the double-
+// compare FPC bug (FPC emits `cmpb; je; cmpb; setbb` — the second cmpb is
+// redundant since flags are unchanged). Each char comparison becomes:
+//   cmpb; jne → at .Lret_char: setb; ret
+// saving one `cmpb` per comparison (fired ~12+ times per call, 66M calls total).
+{$IFDEF AVX2}
+{$L pasbzip2maingtu.o}
 function mainGtU(i1, i2: UInt32; block: PUChar; quadrant: PUInt16;
-                 nblock: UInt32; budget: PInt32): Bool; inline;
+                 nblock: UInt32; budget: PInt32): Bool;
+  external name 'PASBZIP2BLOCKSORT_$$_MAINGTU$LONGWORD$LONGWORD$PUCHAR$PWORD$LONGWORD$PLONGINT$$BYTE';
+{$ELSE}
+function mainGtU(i1, i2: UInt32; block: PUChar; quadrant: PUInt16;
+                 nblock: UInt32; budget: PInt32): Bool;
 var
   k: Int32;
   c1, c2: UChar;
@@ -410,6 +511,7 @@ begin
 
   mainGtU := BZ_FALSE;
 end;
+{$ENDIF AVX2}
 
 procedure mainSimpleSort(ptr: PUInt32; block: PUChar; quadrant: PUInt16;
                          nblock, lo, hi, d: Int32; budget: PInt32);
@@ -593,38 +695,28 @@ begin
   end;
 end;
 
-procedure mainSort(ptr: PUInt32; block: PUChar; quadrant: PUInt16;
-                   ftab: PUInt32; nblock: Int32; {%H-}verb: Int32; budget: PInt32);
-label
-  zero_label;
+{ Phase 11.15: Extract frequency-count and radix-scatter loops from mainSort
+  so FPC can keep block/quadrant/ftab/ptr in registers within each helper.
+  In the full mainSort frame, these pointers are spilled to the stack because
+  all 5 callee-saved registers are consumed by loop induction variables.
+  In each helper frame, FPC assigns the pointer parameters to dedicated
+  callee-saved registers (rdi/rsi/rdx/rcx stay live, r12/r13/r14/r15 for
+  the remainder), eliminating repeated stack reloads per iteration. }
+
+{ Count bigram frequencies and zero quadrant[].
+  ftab[65537] must already be zeroed by caller.
+  NOT inline: called as a regular function so FPC gives its frame its own
+  register allocation, keeping block/quadrant/ftab in dedicated registers. }
+procedure mainFreqCount(block: PUChar; quadrant: PUInt16;
+                        ftab: PUInt32; nblock: Int32);
 var
-  i, j, k, ss, sb: Int32;
-  runningOrder: array[0..255] of Int32;
-  bigDone:      array[0..255] of Bool;
-  copyStart:    array[0..255] of Int32;
-  copyEnd:      array[0..255] of Int32;
-  c1: UChar;
-  numQSorted: Int32;
-  s: UInt16;
-  lo, hi: Int32;
-  vv: Int32;
-  h: Int32;
-  bbStart, bbSize, shifts: Int32;
-  a2update: Int32;
-  qVal: UInt16;
-
-  function BIGFREQ(b: Int32): Int32; inline;
-  begin BIGFREQ := Int32(ftab[(b+1) shl 8]) - Int32(ftab[b shl 8]); end;
-
+  i, j: Int32;
 begin
-  // Set up 2-byte frequency table
-  for i := 65536 downto 0 do ftab[i] := 0;
-
   j := Int32(block[0]) shl 8;
   i := nblock - 1;
   while i >= 3 do begin
-    quadrant[i] := 0;
-    j := (j shr 8) or (Int32(block[i]) shl 8);   Inc(ftab[j]);
+    quadrant[i]   := 0;
+    j := (j shr 8) or (Int32(block[i])   shl 8); Inc(ftab[j]);
     quadrant[i-1] := 0;
     j := (j shr 8) or (Int32(block[i-1]) shl 8); Inc(ftab[j]);
     quadrant[i-2] := 0;
@@ -639,15 +731,18 @@ begin
     Inc(ftab[j]);
     Dec(i);
   end;
+end;
 
-  for i := 0 to BZ_N_OVERSHOOT-1 do begin
-    block[nblock+i]    := block[i];
-    quadrant[nblock+i] := 0;
-  end;
-
-  // Complete initial radix sort
-  for i := 1 to 65536 do ftab[i] := ftab[i] + ftab[i-1];
-
+{ Initial radix scatter: place each suffix into its bucket.
+  ftab[] must already hold cumulative counts (prefix sums).
+  Writes suffix indices into ptr[] in reverse order.
+  NOT inline: called as a regular function for its own register frame. }
+procedure mainRadixScatter(block: PUChar; ftab: PUInt32;
+                            ptr: PUInt32; nblock: Int32);
+var
+  i, j: Int32;
+  s: UInt16;
+begin
   s := UInt16(Int32(block[0]) shl 8);
   i := nblock - 1;
   while i >= 3 do begin
@@ -666,6 +761,47 @@ begin
     j := Int32(ftab[s]) - 1; ftab[s] := UInt32(j); ptr[j] := UInt32(i);
     Dec(i);
   end;
+end;
+
+procedure mainSort(ptr: PUInt32; block: PUChar; quadrant: PUInt16;
+                   ftab: PUInt32; nblock: Int32; {%H-}verb: Int32; budget: PInt32);
+var
+  i, j, k, ss, sb: Int32;
+  runningOrder: array[0..255] of Int32;
+  bigDone:      array[0..255] of Bool;
+  copyStart:    array[0..255] of Int32;
+  copyEnd:      array[0..255] of Int32;
+  c1: UChar;
+  numQSorted: Int32;
+  lo, hi: Int32;
+  vv: Int32;
+  h: Int32;
+  bbStart, bbSize, shifts: Int32;
+  a2update: Int32;
+  qVal: UInt16;
+  // Local pointer copy to eliminate BIGFREQ closure capture of ftab.
+  // With no nested function capturing ftab, FPC can keep ftab_ in a register.
+  ftab_: PUInt32;
+
+begin
+  ftab_ := ftab;
+  // Set up 2-byte frequency table
+  for i := 65536 downto 0 do ftab_[i] := 0;
+
+  // Phase 11.15: hot frequency-count loop extracted to mainFreqCount so FPC
+  // can keep block/quadrant/ftab in registers (not spilled in mainSort frame).
+  mainFreqCount(block, quadrant, ftab_, nblock);
+
+  for i := 0 to BZ_N_OVERSHOOT-1 do begin
+    block[nblock+i]    := block[i];
+    quadrant[nblock+i] := 0;
+  end;
+
+  // Complete initial radix sort
+  for i := 1 to 65536 do ftab_[i] := ftab_[i] + ftab_[i-1];
+
+  // Phase 11.15: hot radix-scatter loop extracted to mainRadixScatter.
+  mainRadixScatter(block, ftab_, ptr, nblock);
 
   // Calculate running order (smallest to largest big bucket) via shell sort
   for i := 0 to 255 do begin
@@ -680,12 +816,12 @@ begin
     for i := h to 255 do begin
       vv := runningOrder[i];
       j  := i;
-      while BIGFREQ(runningOrder[j-h]) > BIGFREQ(vv) do begin
+      while (j > h - 1) and
+            (Int32(ftab_[(runningOrder[j-h]+1) shl 8]) - Int32(ftab_[runningOrder[j-h] shl 8]) >
+             Int32(ftab_[(vv+1) shl 8]) - Int32(ftab_[vv shl 8])) do begin
         runningOrder[j] := runningOrder[j-h];
         Dec(j, h);
-        if j <= (h - 1) then goto zero_label;
       end;
-      zero_label:
       runningOrder[j] := vv;
     end;
   until h = 1;
@@ -699,9 +835,9 @@ begin
     for j := 0 to 255 do begin
       if j <> ss then begin
         sb := (ss shl 8) + j;
-        if (ftab[sb] and BS_SETMASK) = 0 then begin
-          lo := Int32(ftab[sb]   and BS_CLEARMASK);
-          hi := Int32(ftab[sb+1] and BS_CLEARMASK) - 1;
+        if (ftab_[sb] and BS_SETMASK) = 0 then begin
+          lo := Int32(ftab_[sb]   and BS_CLEARMASK);
+          hi := Int32(ftab_[sb+1] and BS_CLEARMASK) - 1;
           if hi > lo then begin
             mainQSort3(ptr, block, quadrant, nblock,
                        lo, hi, BZ_N_RADIX, budget);
@@ -709,7 +845,7 @@ begin
             if budget^ < 0 then Exit;
           end;
         end;
-        ftab[sb] := ftab[sb] or BS_SETMASK;
+        ftab_[sb] := ftab_[sb] or BS_SETMASK;
       end;
     end;
 
@@ -717,10 +853,10 @@ begin
 
     // Step 2: scan big bucket [ss] to synthesise sorted order for [t, ss]
     for j := 0 to 255 do begin
-      copyStart[j] := Int32( ftab[(j shl 8) + ss]     and BS_CLEARMASK);
-      copyEnd  [j] := Int32((ftab[(j shl 8) + ss + 1] and BS_CLEARMASK)) - 1;
+      copyStart[j] := Int32( ftab_[(j shl 8) + ss]     and BS_CLEARMASK);
+      copyEnd  [j] := Int32((ftab_[(j shl 8) + ss + 1] and BS_CLEARMASK)) - 1;
     end;
-    j := Int32(ftab[ss shl 8] and BS_CLEARMASK);
+    j := Int32(ftab_[ss shl 8] and BS_CLEARMASK);
     while j < copyStart[ss] do begin
       k := Int32(ptr[j]) - 1; if k < 0 then Inc(k, nblock);
       c1 := block[k];
@@ -730,7 +866,7 @@ begin
       end;
       Inc(j);
     end;
-    j := Int32(ftab[(ss+1) shl 8] and BS_CLEARMASK) - 1;
+    j := Int32(ftab_[(ss+1) shl 8] and BS_CLEARMASK) - 1;
     while j > copyEnd[ss] do begin
       k := Int32(ptr[j]) - 1; if k < 0 then Inc(k, nblock);
       c1 := block[k];
@@ -746,14 +882,14 @@ begin
       ((copyStart[ss] = 0) and (copyEnd[ss] = nblock-1))
     )), 1007);
 
-    for j := 0 to 255 do ftab[(j shl 8) + ss] := ftab[(j shl 8) + ss] or BS_SETMASK;
+    for j := 0 to 255 do ftab_[(j shl 8) + ss] := ftab_[(j shl 8) + ss] or BS_SETMASK;
 
     // Step 3: mark [ss] done and update quadrant descriptors
     bigDone[ss] := BZ_TRUE;
 
     if i < 255 then begin
-      bbStart := Int32(ftab[ss shl 8] and BS_CLEARMASK);
-      bbSize  := Int32(ftab[(ss+1) shl 8] and BS_CLEARMASK) - bbStart;
+      bbStart := Int32(ftab_[ss shl 8] and BS_CLEARMASK);
+      bbSize  := Int32(ftab_[(ss+1) shl 8] and BS_CLEARMASK) - bbStart;
       shifts  := 0;
       while (bbSize shr shifts) > 65534 do Inc(shifts);
       for j := bbSize-1 downto 0 do begin
