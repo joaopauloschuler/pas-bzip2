@@ -145,6 +145,25 @@ bin/bzip2 -t example.txt.bz2              # test archive integrity
 bin/bunzip2 -c example.txt.bz2            # decompress to stdout
 ```
 
+### Forced decompression and trailing garbage
+
+`-d` decodes concatenated bzip2 streams in order. After a complete stream
+it ignores trailing garbage and warns unless `-q` is set. With `-df`, a bad
+header triggers a copy if the input can be rewound.
+
+| Input to `-df` | Regular file, including redirected stdin | Pipe |
+|---|---|---|
+| Plain data with an invalid first header | Original bytes | Original bytes |
+| One or more complete streams | Decoded data | Decoded data |
+| Complete streams followed by junk | Decoded data **plus the entire original input**, including the junk | Decoded data only |
+
+The regular-file behavior matches bzip2 1.1.0, which rewinds to the start
+on a bad header even after writing decoded data. On pipes the C reference
+can lose buffered plain bytes or append unread junk when the rewind fails.
+The Pascal CLI saves the first header for plain input and ignores junk after
+completed streams on pipes. A truncated next header such as `BZh` still
+causes exit status 2, even with `-f`.
+
 ## Running the Tests
 
 GitHub Actions runs the full suite on every push and pull request. CI uses the [bzip2 1.1.0 reference at `1ea1ac1`](https://github.com/libarchive/bzip2/tree/1ea1ac188ad4b9cb662e3f8314673c63df95a589) in `../bzip2/`. On Ubuntu 24.04, install the build and test dependencies with `sudo apt-get install build-essential fp-compiler python3 strace`.
@@ -169,7 +188,7 @@ Each command rebuilds the CLI and every `src/tests/Test*.pas` program, then runs
 | `TestReferenceVectors` | The three bzip2 sample files (`sample1.bz2`, `sample2.bz2`, `sample3.bz2`) decompress to their exact reference output |
 | `TestBitExactness` | Pascal-compressed output is byte-identical to C libbz2 output for all block sizes, work factors, and corpus types |
 | `TestCrossCompat` | Pascal compress → C decompress, and C compress → Pascal decompress, both yield the original data |
-| `test_cli.py` | Read, write and close failures, forced decompression from pipes, verbose progress and CRCs, and the `bunzip2` and `bzcat` aliases |
+| `test_cli.py` | I/O failures, truncation diagnostics, forced decompression from files and pipes, verbose sorting and CRCs, and the `bunzip2` and `bzcat` aliases |
 
 ## Running the Benchmark
 

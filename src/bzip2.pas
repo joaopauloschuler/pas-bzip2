@@ -11,6 +11,7 @@ uses
   pasbzip2,
   pasbzip2types,
   BaseUnix,
+  InitC,
   Unix,
   SysUtils;
 
@@ -99,6 +100,11 @@ var
   outputHandleJustInCase: THandle;
   workFactor            : Int32;
 
+  { C's unexpected-EOF diagnostic calls perror after a successful read.
+    Save the last failed file/terminal probe separately, since successful
+    FPC calls can clear errno and real I/O failures need their own errno. }
+  eofHintErrno          : cint = 0;
+
   fileMetaInfo          : Stat;
 
   zSuffix  : array[0..BZ_N_SUFFIX_PAIRS-1] of PAnsiChar = (
@@ -184,7 +190,11 @@ var
   retVal: cint;
 begin
   retVal := fchmod(cint(fd), fileMetaInfo.st_mode);
-  if retVal <> 0 then ioError;
+  if retVal <> 0 then
+  begin
+    fpSetErrno(fpGetCErrno);
+    ioError;
+  end;
   { fchown may fail with EPERM — ignore it (same as C version) }
   fchown(cint(fd), fileMetaInfo.st_uid, fileMetaInfo.st_gid);
 end;
@@ -627,7 +637,7 @@ begin
       Format(#10 + '%s: Compressed file ends unexpectedly;' + #10 + #9 +
              'perhaps it is corrupted?  *Possible* reason follows.' + #10,
              [progName]));
-    Write(ErrOutput, Format('%s: %s' + #10, [progName, my_strerror]));
+    Write(ErrOutput, Format('%s: %s' + #10, [progName, c_strerror(eofHintErrno)]));
     showFileNames;
     cadvise;
   end;
@@ -804,6 +814,7 @@ begin
   fd := fpOpen(name, O_RDONLY);
   if fd < 0 then
   begin
+    eofHintErrno := fpGetErrno;
     Result := BZ_FALSE;
     Exit;
   end;
@@ -1234,6 +1245,7 @@ begin
           setExit(1);
           Exit;
         end;
+        eofHintErrno := fpGetCErrno;
       end;
     SM_F2O:
       begin

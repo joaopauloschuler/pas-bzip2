@@ -295,13 +295,9 @@ end;
   leaves no register for bhtab, fmap, or eclass — all three are spilled to
   the stack and reloaded on every inner bhtab scan iteration.
 
-  In this extracted helper with only 4 parameters (fmap, eclass, bhtab, nblock):
-  - rdi=fmap, rsi=eclass, rdx=bhtab — all stay in registers throughout!
-  - The 5 callee-saved registers are available for H, nNotDone, r, l, k.
-
   NOT inline: must be a real function call to get its own register frame. }
 procedure fallbackSortLoop(fmap: PUInt32; eclass: PUInt32;
-                            bhtab: PUInt32; nblock: Int32);
+                            bhtab: PUInt32; nblock, verb: Int32);
 var
   H, k, l, r, nNotDone: Int32;
 begin
@@ -326,13 +322,15 @@ begin
       end;
     end;
 
+    if verb >= 4 then
+      WriteLn(ErrOutput, '        depth ', H:6, ' has ', nNotDone:6, ' unresolved strings');
     H := H * 2;
     if (H > nblock) or (nNotDone = 0) then break;
   end;
 end;
 
 procedure fallbackSort(fmap: PUInt32; eclass: PUInt32; bhtab: PUInt32;
-                       nblock: Int32; {%H-}verb: Int32);
+                       nblock, verb: Int32);
 var
   ftab:     array[0..256] of Int32;
   ftabCopy: array[0..255] of Int32;
@@ -348,6 +346,7 @@ begin
   eclass8 := PUChar(eclass);
 
   // Initial 1-char radix sort to generate fmap and BH bits
+  if verb >= 4 then WriteLn(ErrOutput, '        bucket sorting ...');
   for i := 0 to 256 do ftab[i] := 0;
   for i := 0 to nblock-1 do Inc(ftab[eclass8[i]]);
   for i := 0 to 255 do ftabCopy[i] := ftab[i];
@@ -374,11 +373,11 @@ begin
     bhtab_[j shr 5] := bhtab_[j shr 5] and not (UInt32(1) shl (j and 31));
   end;
 
-  // Phase 11.18: hot refinement loop extracted to fallbackSortLoop so FPC
-  // can keep fmap/eclass/bhtab in rdi/rsi/rdx throughout.
-  fallbackSortLoop(fmap, eclass, bhtab_, nblock);
+  // Keep the refinement loop separate from the large stack arrays above.
+  fallbackSortLoop(fmap, eclass, bhtab_, nblock, verb);
 
   // Reconstruct original block in eclass8[0..nblock-1]
+  if verb >= 4 then WriteLn(ErrOutput, '        reconstructing block ...');
   j := 0;
   for i := 0 to nblock-1 do begin
     while ftabCopy[j] = 0 do Inc(j);
@@ -764,7 +763,7 @@ begin
 end;
 
 procedure mainSort(ptr: PUInt32; block: PUChar; quadrant: PUInt16;
-                   ftab: PUInt32; nblock: Int32; {%H-}verb: Int32; budget: PInt32);
+                   ftab: PUInt32; nblock, verb: Int32; budget: PInt32);
 var
   i, j, k, ss, sb: Int32;
   runningOrder: array[0..255] of Int32;
@@ -786,6 +785,7 @@ var
 begin
   ftab_ := ftab;
   // Set up 2-byte frequency table
+  if verb >= 4 then WriteLn(ErrOutput, '        main sort initialise ...');
   for i := 65536 downto 0 do ftab_[i] := 0;
 
   // Phase 11.15: hot frequency-count loop extracted to mainFreqCount so FPC
@@ -798,6 +798,7 @@ begin
   end;
 
   // Complete initial radix sort
+  if verb >= 4 then WriteLn(ErrOutput, '        bucket sorting ...');
   for i := 1 to 65536 do ftab_[i] := ftab_[i] + ftab_[i-1];
 
   // Phase 11.15: hot radix-scatter loop extracted to mainRadixScatter.
@@ -839,6 +840,10 @@ begin
           lo := Int32(ftab_[sb]   and BS_CLEARMASK);
           hi := Int32(ftab_[sb+1] and BS_CLEARMASK) - 1;
           if hi > lo then begin
+            if verb >= 4 then
+              WriteLn(ErrOutput, '        qsort [0x', LowerCase(IntToHex(ss, 1)),
+                      ', 0x', LowerCase(IntToHex(j, 1)), ']   done ', numQSorted,
+                      '   this ', hi - lo + 1);
             mainQSort3(ptr, block, quadrant, nblock,
                        lo, hi, BZ_N_RADIX, budget);
             Inc(numQSorted, hi - lo + 1);
@@ -902,6 +907,9 @@ begin
       AssertH(Bool(Ord(((bbSize-1) shr shifts) <= 65535)), 1002);
     end;
   end;
+  if verb >= 4 then
+    WriteLn(ErrOutput, '        ', nblock, ' pointers, ', numQSorted, ' sorted, ',
+            nblock - numQSorted, ' scanned');
 end;
 
 // ---------------------------------------------------------------------------
@@ -942,8 +950,14 @@ begin
     budget     := budgetInit;
 
     mainSort(ptr, block, quadrant, ftab, nblock, verb, @budget);
-    if budget < 0 then
+    if verb >= 3 then
+      WriteLn(ErrOutput, Format('      %d work, %d block, ratio %5.2f',
+              [budgetInit - budget, nblock, Single((budgetInit - budget) / nblock)]));
+    if budget < 0 then begin
+      if verb >= 2 then
+        WriteLn(ErrOutput, '    too repetitive; using fallback sorting algorithm');
       fallbackSort(s^.arr1, s^.arr2, ftab, nblock, verb);
+    end;
   end;
 
   s^.origPtr := -1;

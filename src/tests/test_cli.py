@@ -1,6 +1,7 @@
 """Run on Linux with python3 src/tests/test_cli.py [path/to/bzip2]."""
 
 import bz2
+import errno
 import os
 from pathlib import Path
 import resource
@@ -56,8 +57,9 @@ class CliTests(unittest.TestCase):
         self.assert_io_failure(result, self.plain, content, self.archive)
 
     def test_failed_read_is_not_eof(self):
-        for flag, content in [("-d", ARCHIVE), ("-t", ARCHIVE), ("-df", DATA)]:
-            with self.subTest(flag=flag):
+        for flag, content in [("-d", ARCHIVE[:4]), ("-d", ARCHIVE),
+                              ("-t", ARCHIVE), ("-df", DATA)]:
+            with self.subTest(flag=flag, size=len(content)):
                 # Keeping the writer open makes the next read return EAGAIN.
                 reader, writer = os.pipe()
                 try:
@@ -69,6 +71,34 @@ class CliTests(unittest.TestCase):
                     os.close(writer)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(b"I/O", result.stderr)
+                self.assertIn(os.strerror(errno.EAGAIN).encode(), result.stderr)
+
+    def test_truncated_input(self):
+        # C's perror reports the earlier terminal or output-file probe.
+        truncated = ARCHIVE[:-1]
+        self.archive.write_bytes(truncated)
+        for args, source, target, hint in [
+            (["-d"], "(stdin)", "(stdout)", errno.ENOTTY),
+            (["-dc", "data.bz2"], "data.bz2", "(stdout)", 0),
+            (["-d", "data.bz2"], "data.bz2", "data", errno.ENOENT),
+        ]:
+            with self.subTest(args=args):
+                result = run(PROGRAM, *args, cwd=self.directory, input=truncated)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                prefix = (
+                    f"\n{PROGRAM.name}: Compressed file ends unexpectedly;\n"
+                    "\tperhaps it is corrupted?  *Possible* reason follows.\n"
+                    f"{PROGRAM.name}: {os.strerror(hint)}\n"
+                    f"\tInput file = {source}, output file = {target}\n"
+                )
+                self.assertTrue(result.stderr.startswith(prefix.encode()), result.stderr)
+                self.assertFalse(self.plain.exists())
+                self.assertEqual(self.archive.read_bytes(), truncated)
+
+        result = run(PROGRAM, "-dq", input=truncated)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, b"")
 
     @unittest.skipUnless(shutil.which("strace"), "close fault injection needs strace")
     def test_output_close_failure(self):
@@ -95,16 +125,84 @@ class CliTests(unittest.TestCase):
                 self.assert_io_failure(result, source, content, output)
                 source.unlink()
 
-    def test_forced_copy_from_pipe(self):
-        content = b"BZh!" + DATA * 4
-        result = run(PROGRAM, "-df", input=content)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, content)
+    def test_forced_decompression(self):
+        # The C CLI rewinds on a bad header, even after decoding valid streams.
+        # Pipes cannot rewind. Exercise both short and multi-buffer tails.
+        plain = b"BZh!" + DATA * 4
+        streams = ARCHIVE + bz2.compress(b"second")
+        for content, decoded, rewind in [
+            (plain, plain, False),
+            (ARCHIVE, DATA, False),
+            (streams, DATA + b"second", False),
+            (ARCHIVE + b"junk", DATA, True),
+            (streams + b"trailing junk" * 1000, DATA + b"second", True),
+        ]:
+            with self.subTest(length=len(content)):
+                self.archive.write_bytes(content)
+                file_result = run(PROGRAM, "-dfc", self.archive)
+                pipe_result = run(PROGRAM, "-df", input=content)
+                for result in (file_result, pipe_result):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                self.assertEqual(file_result.stdout, decoded + (content if rewind else b""))
+                self.assertEqual(pipe_result.stdout, decoded)
 
-    def test_forced_decompression_from_pipe(self):
-        result = run(PROGRAM, "-df", input=ARCHIVE * 2 + b"trailing junk")
+    def test_trailing_garbage(self):
+        result = run(PROGRAM, "-d", input=ARCHIVE + b"junk")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, DATA * 2)
+        self.assertEqual(result.stdout, DATA)
+        self.assertIn(b"trailing garbage after EOF ignored", result.stderr)
+
+        # A partial next header is truncation, even with -f.
+        result = run(PROGRAM, "-df", input=ARCHIVE + b"BZh")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, DATA)
+        self.assertIn(b"Compressed file ends unexpectedly", result.stderr)
+
+    def test_verbose_compression(self):
+        # Exact stderr from bzip2 1.1.0, including spaces after the final CRC.
+        block = b"    block 1: crc = 0x648cbb73, combined CRC = 0x648cbb73, size = 3\n"
+        sort = (b"        bucket sorting ...\n"
+                b"        depth      1 has      0 unresolved strings\n"
+                b"        reconstructing block ...\n")
+        coding = (
+            b"      3 in block, 4 after MTF & 1-2 coding, 3+2 syms in use\n"
+            b"      initial group 2, [0 .. 3], has 3 syms (75.0%)\n"
+            b"      initial group 1, [4 .. 4], has 1 syms (25.0%)\n"
+            b"      pass 1: size is 1, grp uses are 0 1 \n"
+            b"      pass 2: size is 1, grp uses are 1 0 \n"
+            b"      pass 3: size is 1, grp uses are 1 0 \n"
+            b"      pass 4: size is 1, grp uses are 1 0 \n"
+            b"      bytes: mapping 7, selectors 2, code lengths 3, codes 1\n"
+        )
+        summary = (b"    final combined CRC = 0x648cbb73\n"
+                   b"    0.079:1, 101.333 bits/byte, -1166.67% saved, 3 in, 38 out.\n")
+        for flag, data, progress in [
+            ("-vvc", b"", b"    final combined CRC = 0x00000000\n    no data compressed.\n"),
+            ("-vvc", b"abc", block + summary),
+            ("-vvvc", b"abc", block + coding + summary),
+            ("-vvvvc", b"abc", block + sort + coding + summary),
+        ]:
+            with self.subTest(flag=flag, data=data):
+                result = run(PROGRAM, flag, input=data)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, bz2.compress(data))
+                self.assertEqual(result.stderr, b"  (stdin): \n" + progress)
+
+    def test_verbose_sort_fallback(self):
+        data = b"abc" * 4000
+        result = run(PROGRAM, "-vvvvc", input=data)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, bz2.compress(data))
+        self.assertIn(
+            b"        main sort initialise ...\n"
+            b"        bucket sorting ...\n"
+            b"        qsort [0x61, 0x62]   done 0   this 4000\n"
+            b"      108144 work, 12000 block, ratio  9.01\n"
+            b"    too repetitive; using fallback sorting algorithm\n"
+            b"        bucket sorting ...\n",
+            result.stderr,
+        )
 
     def test_verbose_decompression(self):
         # Two blocks at level 1, the first spanning multiple output buffers.
