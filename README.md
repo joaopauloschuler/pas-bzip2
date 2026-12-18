@@ -96,12 +96,13 @@ function BZ2_bzlibVersion: PChar;   // returns '1.1.0'
 │   └── <a href="src/tests/">tests/</a>
 │       ├── <a href="src/tests/TestCRC.pas">TestCRC.pas</a>            # Validate BZ2_crc32Table against C libbz2
 │       ├── <a href="src/tests/TestHuffman.pas">TestHuffman.pas</a>        # Unit tests for Huffman primitives
+│       ├── <a href="src/tests/TestBzOpen.pas">TestBzOpen.pas</a>         # File modes and descriptor handling
 │       ├── <a href="src/tests/TestRoundTrip.pas">TestRoundTrip.pas</a>      # Compress → decompress, verify recovery
 │       ├── <a href="src/tests/TestReferenceVectors.pas">TestReferenceVectors.pas</a>  # Decompress sample{1,2,3}.bz2 → byte-exact match
 │       ├── <a href="src/tests/TestBitExactness.pas">TestBitExactness.pas</a>   # Pascal compress output == C libbz2 compress output
 │       ├── <a href="src/tests/TestCrossCompat.pas">TestCrossCompat.pas</a>    # Pascal→C decompress and C→Pascal decompress
 │       ├── <a href="src/tests/Benchmark.pas">Benchmark.pas</a>          # MB/s throughput: Pascal vs C for compress + decompress
-│       ├── <a href="src/tests/test_cli.py">test_cli.py</a>            # CLI I/O and symlink regression tests
+│       ├── <a href="src/tests/test_cli.py">test_cli.py</a>            # CLI I/O, verbose output and symlink regression tests
 │       └── <a href="src/tests/build.sh">build.sh</a>               # Build the CLI, tests, and benchmark
 ├── <a href="bin/">bin/</a>
 ├── <a href="install_dependencies.sh">install_dependencies.sh</a>        # Install FPC, GCC, and other dependencies
@@ -147,6 +148,7 @@ bin/bunzip2 -c example.txt.bz2            # decompress to stdout
 ```bash
 bin/TestCRC
 bin/TestHuffman
+bin/TestBzOpen
 bin/TestRoundTrip
 bin/TestReferenceVectors
 bin/TestBitExactness
@@ -158,11 +160,12 @@ python3 src/tests/test_cli.py
 |------|----------------|
 | `TestCRC` | All 256 entries of `BZ2_crc32Table` match the C reference; `BZ_UPDATE_CRC` spot-checks pass |
 | `TestHuffman` | Code-length assignment, code assignment, and decode-table construction for degenerate, small, and large symbol sets |
+| `TestBzOpen` | Block size for `w0`, creation permissions, close-on-exec and handling of caller-supplied descriptors |
 | `TestRoundTrip` | Compress then decompress recovers the original for random, uniform, pattern, and edge-case buffers across all block sizes (bs=1..9) |
 | `TestReferenceVectors` | The three bzip2 sample files (`sample1.bz2`, `sample2.bz2`, `sample3.bz2`) decompress to their exact reference output |
 | `TestBitExactness` | Pascal-compressed output is byte-identical to C libbz2 output for all block sizes, work factors, and corpus types |
 | `TestCrossCompat` | Pascal compress → C decompress, and C compress → Pascal decompress, both yield the original data |
-| `test_cli.py` | Read, write and close failures, forced decompression from pipes, and the `bunzip2` and `bzcat` aliases |
+| `test_cli.py` | Read, write and close failures, forced decompression from pipes, verbose progress and CRCs, and the `bunzip2` and `bzcat` aliases |
 
 ## Running the Benchmark
 

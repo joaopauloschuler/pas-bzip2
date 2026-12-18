@@ -33,7 +33,7 @@ else
   gcc -O2 -c *.c
   ar rcs libpasbzip2_ref.a *.o
 
-  programs+=(TestCRC TestHuffman TestRoundTrip TestReferenceVectors
+  programs+=(TestCRC TestHuffman TestBzOpen TestRoundTrip TestReferenceVectors
              TestBitExactness TestCrossCompat Benchmark)
   ln -s "$SRC_DIR"/tests/*.pas .
 fi

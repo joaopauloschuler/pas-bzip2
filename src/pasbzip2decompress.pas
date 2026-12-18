@@ -942,6 +942,8 @@ begin
   if uc <> $59 then begin retVal := BZ_DATA_ERROR; goto save_state_and_return; end;
 
   Inc(s^.currBlockNo);
+  if s^.verbosity >= 2 then
+    Write(ErrOutput, #10, '    [', s^.currBlockNo, ': huff+mtf ');
 
   { Assemble storedBlockCRC from 4 bytes }
   s^.storedBlockCRC := 0;
@@ -1710,6 +1712,7 @@ begin
   s^.state_out_ch  := 0;
   BZ_INITIALISE_CRC(s^.calculatedBlockCRC);
   s^.state := BZ_X_OUTPUT;
+  if s^.verbosity >= 2 then Write(ErrOutput, 'rt+rld');
 
   if s^.smallDecompress <> 0 then
   begin

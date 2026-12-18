@@ -106,6 +106,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, DATA * 2)
 
+    def test_verbose_decompression(self):
+        # Two blocks at level 1, the first spanning multiple output buffers.
+        data = bytes(range(256)) * 400
+        archive = bz2.compress(data, compresslevel=1)
+        for flag, progress in [
+            ("-dvv", b"\n    [1: huff+mtf rt+rld]"
+                     b"\n    [2: huff+mtf rt+rld]"),
+            ("-dsvvv", b"\n    [1: huff+mtf rt+rld {0xe49508f3, 0xe49508f3}]"
+                       b"\n    [2: huff+mtf rt+rld {0x9151a57c, 0x9151a57c}]"
+                       b"\n    combined CRCs: stored = 0x587bb49b, computed = 0x587bb49b"),
+        ]:
+            with self.subTest(flag=flag):
+                result = run(PROGRAM, flag, input=archive)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, data)
+                self.assertEqual(result.stderr, b"  (stdin): " + progress + b"\n    done\n")
+
+    def test_verbose_crc_errors(self):
+        # First byte of the block CRC, then the combined CRC of an empty stream.
+        bad_block = bytearray(ARCHIVE)
+        bad_block[10] ^= 1
+        bad_stream = bytearray(bz2.compress(b""))
+        bad_stream[-1] ^= 1
+        for archive, progress in [
+            (bad_block, b"\n    [1: huff+mtf rt+rld {0xd04c26a0, 0xd14c26a0}]"),
+            (bad_stream, b"\n    combined CRCs: stored = 0x00000001, computed = 0x00000000"),
+        ]:
+            with self.subTest(progress=progress):
+                result = run(PROGRAM, "-tvvv", input=archive)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                prefix = b"  (stdin): " + progress + b"data integrity (CRC) error in data\n"
+                self.assertTrue(result.stderr.startswith(prefix), result.stderr)
+
     def test_bunzip2_symlink(self):
         alias = self.directory / "bunzip2"
         alias.symlink_to(PROGRAM)

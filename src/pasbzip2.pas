@@ -109,6 +109,7 @@ implementation
 
 uses
   BaseUnix,
+  Linux,
   Unix,
   pasbzip2tables,      // BZ_INITIALISE_CRC
   pasbzip2compress,    // BZ2_bsInitWrite, bsFinishWrite, BZ2_compressBlock
@@ -685,6 +686,10 @@ begin
       if (s^.nblock_used = s^.save_nblock + 1) and (s^.state_out_len = 0) then
       begin
         BZ_FINALISE_CRC(s^.calculatedBlockCRC);
+        if s^.verbosity >= 3 then
+          Write(ErrOutput, ' {0x', LowerCase(HexStr(s^.storedBlockCRC, 8)),
+                ', 0x', LowerCase(HexStr(s^.calculatedBlockCRC, 8)), '}');
+        if s^.verbosity >= 2 then Write(ErrOutput, ']');
         if s^.calculatedBlockCRC <> s^.storedBlockCRC then
         begin
           Result := BZ_DATA_ERROR; Exit;
@@ -705,6 +710,10 @@ begin
       r := BZ2_decompress(s);
       if r = BZ_STREAM_END then
       begin
+        if s^.verbosity >= 3 then
+          Write(ErrOutput, #10, '    combined CRCs: stored = 0x',
+                LowerCase(HexStr(s^.storedCombinedCRC, 8)), ', computed = 0x',
+                LowerCase(HexStr(s^.calculatedCombinedCRC, 8)));
         if s^.calculatedCombinedCRC <> s^.storedCombinedCRC then
         begin
           Result := BZ_DATA_ERROR; Exit;
@@ -1220,9 +1229,7 @@ begin
       'r': writing := 0;
       'w': writing := 1;
       's': smallMode := 1;
-      else
-        if (p^ >= '1') and (p^ <= '9') then
-          blockSize100k := Ord(p^) - BZ_HDR_0;
+      '0'..'9': blockSize100k := Ord(p^) - BZ_HDR_0;
     end;
     Inc(p);
   end;
@@ -1241,12 +1248,22 @@ begin
         flags := O_WRONLY or O_CREAT or O_TRUNC
       else
         flags := O_RDONLY;
-      fp := fpOpen(path, flags, &644);
+      // fopen("rbe"/"wbe") requests close-on-exec and lets umask limit creation.
+      fp := fpOpen(path, flags or O_CLOEXEC, &666);
     end;
   end
   else
   begin
-    // bzdopen: fd already provided
+    // Like fdopen, check access without changing the caller's descriptor flags.
+    flags := fpFcntl(fd, F_GetFl);
+    if flags < 0 then Exit(nil);
+    flags := flags and (O_WRONLY or O_RDWR);
+    if ((writing <> 0) and (flags = O_RDONLY)) or
+       ((writing = 0) and (flags = O_WRONLY)) then
+    begin
+      fpSetErrno(ESysEINVAL);
+      Exit(nil);
+    end;
     fp := THandle(fd);
   end;
 
