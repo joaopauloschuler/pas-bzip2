@@ -203,6 +203,22 @@ end;
 // ---------------------------------------------------------------------------
 {$IFDEF AVX2}
 
+// pasbzip2generatemtf.s addresses these fields by byte offset.
+const
+  MTFLayoutOK =
+    (PtrUInt(@PEState(nil)^.ptr)        =  56) and
+    (PtrUInt(@PEState(nil)^.block)      =  64) and
+    (PtrUInt(@PEState(nil)^.mtfv)       =  72) and
+    (PtrUInt(@PEState(nil)^.nblock)     = 108) and
+    (PtrUInt(@PEState(nil)^.nInUse)     = 124) and
+    (PtrUInt(@PEState(nil)^.inUse)      = 128) and
+    (PtrUInt(@PEState(nil)^.unseqToSeq) = 384) and
+    (PtrUInt(@PEState(nil)^.nMTF)       = 668) and
+    (PtrUInt(@PEState(nil)^.mtfFreq)    = 672);
+{$IF NOT MTFLayoutOK}
+  {$FATAL TEState offsets do not match pasbzip2generatemtf.s}
+{$ENDIF}
+
 // Link the pre-assembled object; the symbol matches FPC's name mangling.
 {$L pasbzip2generatemtf.o}
 procedure generateMTFValues(s: PEState);

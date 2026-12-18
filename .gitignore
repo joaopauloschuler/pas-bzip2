@@ -9,6 +9,7 @@ src/test_*
 # Output programs
 *.out
 # Compiled binaries
+/src/bzip2
 bin/*
 backup
 *.lps

@@ -25,11 +25,11 @@ uses
   cbzip2;
 
 // ---------------------------------------------------------------------------
-// Bind the C table as an external variable (exported by libbz2.so).
+// Bind the C table from the same reference library as the functions.
 // ---------------------------------------------------------------------------
 var
   C_crc32Table: array[0..255] of UInt32;
-    external 'bz2' name 'BZ2_crc32Table';
+    external LIBBZ2 name 'BZ2_crc32Table';
 
 // ---------------------------------------------------------------------------
 // Helper: compute CRC of Len bytes at Buf using the Pascal inlines.
