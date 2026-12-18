@@ -75,6 +75,7 @@ type
     // EOF / error flags replacing C's ferror() / myfeof()
     atEof         : Bool;
     hasIOErr      : Bool;
+    borrowedStdio : Bool;  // bzopen with an empty path borrows stdin or stdout
   end;
 
 function  BZ2_bzWriteOpen(bzerror: PInt32; f: THandle;
@@ -871,6 +872,7 @@ begin
   bzf^.writing       := BZ_TRUE;
   bzf^.atEof         := BZ_FALSE;
   bzf^.hasIOErr      := BZ_FALSE;
+  bzf^.borrowedStdio := BZ_FALSE;
   bzf^.strm.bzalloc  := nil;
   bzf^.strm.bzfree   := nil;
   bzf^.strm.opaque   := nil;
@@ -1044,6 +1046,7 @@ begin
   bzf^.writing       := BZ_FALSE;
   bzf^.atEof         := BZ_FALSE;
   bzf^.hasIOErr      := BZ_FALSE;
+  bzf^.borrowedStdio := BZ_FALSE;
   bzf^.strm.bzalloc  := nil;
   bzf^.strm.bzfree   := nil;
   bzf^.strm.opaque   := nil;
@@ -1211,6 +1214,7 @@ var
   p             : PChar;
   unused        : array[0..BZ_MAX_UNUSED - 1] of Char;
   flags         : Int32;
+  borrowedStdio : Bool;
 begin
   blockSize100k := 9;
   writing       := 0;
@@ -1234,11 +1238,13 @@ begin
     Inc(p);
   end;
 
+  borrowedStdio := BZ_FALSE;
   if open_mode = 0 then
   begin
     // bzopen: open by path (or use stdin/stdout for empty path)
     if (path = nil) or (path^ = #0) then
     begin
+      borrowedStdio := BZ_TRUE;
       if writing <> 0 then fp := StdOutputHandle
       else fp := StdInputHandle;
     end
@@ -1282,11 +1288,10 @@ begin
 
   if bzfp = nil then
   begin
-    // close the fd only if we opened it ourselves
-    if (open_mode = 0) and (fp <> StdInputHandle) and (fp <> StdOutputHandle) then
-      fpClose(fp);
+    if borrowedStdio = BZ_FALSE then fpClose(fp);
     Result := nil; Exit;
   end;
+  PbzFile(bzfp)^.borrowedStdio := borrowedStdio;
   Result := bzfp;
 end;
 
@@ -1349,9 +1354,11 @@ procedure BZ2_bzclose(b: BZFILE);
 var
   bzerr : Int32;
   fp    : THandle;
+  borrowedStdio: Bool;
 begin
   if b = nil then Exit;
   fp := PbzFile(b)^.handle;
+  borrowedStdio := PbzFile(b)^.borrowedStdio;
   if PbzFile(b)^.writing = BZ_TRUE then
   begin
     BZ2_bzWriteClose(@bzerr, b, 0, nil, nil);
@@ -1360,8 +1367,7 @@ begin
   end
   else
     BZ2_bzReadClose(@bzerr, b);
-  if (fp <> StdInputHandle) and (fp <> StdOutputHandle) then
-    fpClose(fp);
+  if borrowedStdio = BZ_FALSE then fpClose(fp);
 end;
 
 // ---------------------------------------------------------------------------
