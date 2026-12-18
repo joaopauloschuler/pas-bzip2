@@ -189,6 +189,15 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(result.stdout, bz2.compress(data))
                 self.assertEqual(result.stderr, b"  (stdin): \n" + progress)
 
+    def test_verbose_summary_rounding(self):
+        # 39 bytes out of 160 saves exactly 75.625%. C rounds ties to even.
+        data = b"A" * 160
+        result = run(PROGRAM, "-vc", input=data)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, bz2.compress(data))
+        self.assertEqual(result.stderr,
+                         b"  (stdin):  4.103:1,  1.950 bits/byte, 75.62% saved, 160 in, 39 out.\n")
+
     def test_verbose_sort_fallback(self):
         data = b"abc" * 4000
         result = run(PROGRAM, "-vvvvc", input=data)

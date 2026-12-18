@@ -25,6 +25,8 @@ function  fchmod(fd: cint; mode: mode_t): cint; cdecl; external 'c';
 function  fchown(fd: cint; owner: uid_t; grp: gid_t): cint; cdecl; external 'c';
 function  c_strerror(errnum: cint): PAnsiChar; cdecl; external 'c' name 'strerror';
 function  isatty(fd: cint): cint; cdecl; external 'c';
+function  snprintf(buf: PAnsiChar; size: SizeUInt; fmt: PAnsiChar): cint;
+          cdecl; varargs; external 'c';
 
 { ----------------------------------------------------------- }
 { --- Constants                                           --- }
@@ -215,7 +217,7 @@ var
   bzerr, bzerr_dummy                   : Int32;
   nbytes_in, nbytes_out                : UInt64;
   nbytes_in_d, nbytes_out_d            : Double;
-  buf_nin, buf_nout                    : AnsiString;
+  summary                              : array[0..255] of AnsiChar;
   nread                                : SizeInt;
 begin
   bzf := nil;
@@ -255,15 +257,12 @@ begin
       nbytes_out := (UInt64(nbytes_out_hi32) shl 32) or UInt64(nbytes_out_lo32);
       nbytes_in_d  := nbytes_in;
       nbytes_out_d := nbytes_out;
-      buf_nin  := IntToStr(nbytes_in);
-      buf_nout := IntToStr(nbytes_out);
-      Write(ErrOutput,
-        Format('%6.3f:1, %6.3f bits/byte, %5.2f%% saved, %s in, %s out.' + #10,
-          [ nbytes_in_d / nbytes_out_d,
-            (8.0 * nbytes_out_d) / nbytes_in_d,
-            100.0 * (1.0 - nbytes_out_d / nbytes_in_d),
-            buf_nin,
-            buf_nout ]));
+      { Match printf's rounding of halfway cases such as 75.625% saved. }
+      snprintf(@summary[0], SizeOf(summary), '%6.3f:1, %6.3f bits/byte, %5.2f%% saved, ',
+               nbytes_in_d / nbytes_out_d,
+               (8.0 * nbytes_out_d) / nbytes_in_d,
+               100.0 * (1.0 - nbytes_out_d / nbytes_in_d));
+      WriteLn(ErrOutput, summary, nbytes_in, ' in, ', nbytes_out, ' out.');
     end;
   end;
 
