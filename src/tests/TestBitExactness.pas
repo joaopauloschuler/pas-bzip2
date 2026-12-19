@@ -281,6 +281,13 @@ begin
   WriteLn;
 
   begin
+    // Descending bytes give BWT symbols 1..n-1, 0. This visits every
+    // nonzero MTF rank and finds zero at the last active position,
+    // with and without a trailing zero in the unused part of the list.
+    for i := 0 to 255 do litBuf[i] := Byte(255 - i);
+    if not SweepOne(@litBuf[1], 255, 1, 30, 'mtf-255') then Inc(fails);
+    if not SweepOne(@litBuf[0], 256, 1, 30, 'mtf-256') then Inc(fails);
+
     for i := 0 to 4095 do
       litBuf[i] := Byte(Ord('Hello, bzip2 world! '[(i mod 20) + 1]));
 
